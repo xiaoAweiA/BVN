@@ -458,7 +458,7 @@ static int runObvn(bool training, const bvn::TrainingSetup& setup, bool desktop)
         }
         auto logicEnd = Clock::now();
         if (!started && game.ready()) {
-            if (api.imageReadAhead) api.imageReadAhead->stop();
+            if (!desktop && api.imageReadAhead) api.imageReadAhead->stop();
             if (!training && !desktop) portraits.request(g_ren,stage.display());
             game.showDiagnostics(showFps);
             started = desktop || (training ? game.startTraining(error, setup) : game.openMenu(error));
@@ -577,6 +577,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     // Keep folder paths and fighter IDs in Unicode all the way to the XML.
     std::vector<std::string> args;
     for (int i=0;i<__argc;++i) args.push_back(fs::path(__wargv[i]).u8string());
+    // A converted desktop game carries its own manifest beside the player.
+    // Explicit command-line options still take precedence.
+    if (args.size()==1) {
+        wchar_t module[32768];
+        const DWORD n=GetModuleFileNameW(nullptr,module,_countof(module));
+        if (n && n<_countof(module)) {
+            auto folder=fs::path(module).parent_path();
+            std::error_code ec;
+            if (fs::is_regular_file(folder/L"document.json",ec)) {
+                args.emplace_back("--document");
+                args.emplace_back(folder.u8string());
+            }
+        }
+    }
     std::vector<fs::path> importSources;
     bool singleDrop=false;
     if (args.size()>1 && (args[1]=="--assets" || args[1].rfind("-",0)!=0)) {
@@ -645,6 +659,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     wc.lpfnWndProc = WndProc;
     wc.hInstance = instance;
     wc.lpszClassName = L"BvnNativeHost";
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassW(&wc);

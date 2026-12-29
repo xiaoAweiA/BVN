@@ -104,7 +104,7 @@ struct Pass {
                 items[i].skip=true;
                 continue;
             }
-            if (!i || !mapped(r) || r.blendMode!=Normal || r.ma!=1 || r.alpha!=1 || r.aa!=0 ||
+            if (!i || r.windowLayer.owner || !mapped(r) || r.blendMode!=Normal || r.ma!=1 || r.alpha!=1 || r.aa!=0 ||
                 r.colorMatrix || r.masked || r.maskRaster || !r.maskPath.empty()) continue;
             const auto& c=*r.region.coverage;
             Box uv,out;

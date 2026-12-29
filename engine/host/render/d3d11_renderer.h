@@ -6,6 +6,7 @@
 #include <wrl/client.h>
 #include <wincodec.h>
 #include <array>
+#include <algorithm>
 #include <list>
 #include <cstdint>
 #include <memory>
@@ -127,7 +128,20 @@ public:
     ComPtr<ID3D11ShaderResourceView> residentAtlas(const bvn::TexturePage& page);
     ID3D11ShaderResourceView* loadMask(const std::string& path, const bvn::TextureRegion& region, int w, int h);
     // True if the working set exceeds the initial read-ahead budget.
-    bool prefetch(const bvn::GfxPack& pack);
+    struct LoadBudget {
+        size_t remaining=0,perPack=0,png=0,largePng=0;
+        // Leave space for wide scenery when GUI packs register first.
+        // Large images can use either pool, small images only the shared one.
+        bool reserveImage(size_t bytes) {
+            if (bytes<(512u<<10) || bytes>(24u<<20)) return false;
+            size_t reserved=bytes>=(2u<<20) ? std::min(bytes,largePng) : 0;
+            if (bytes-reserved>png) return false;
+            largePng-=reserved;
+            png-=bytes-reserved;
+            return true;
+        }
+    };
+    bool prefetch(const bvn::GfxPack& pack,LoadBudget* loading=nullptr);
     void prefetchTimeline(const bvn::TimelinePrefetch& forecast);
     void prefetchImage(const std::string& key, std::shared_ptr<const std::vector<uint8_t>> bytes,
                        size_t estimate, bool priority=false);
@@ -138,6 +152,11 @@ public:
     ID3D11ShaderResourceView* loadRaster(const std::shared_ptr<const bvn::Raster>& image);
     ID3D11ShaderResourceView* createFontAtlas();
     ID3D11ShaderResourceView* whiteTexture();
+    // A transparent target, independent of both the swapchain and the
+    // optional reduced-resolution stage. One allocation per surface size.
+    bool ensureWindowLayer() const;
+    void beginWindowLayer();
+    void endWindowLayer(int blend,float opacity);
     void flushBatch();
     // Drop derived resources only after the corresponding CPU snapshots expire.
     size_t releaseExpiredRasters();
@@ -206,6 +225,10 @@ private:
     ComPtr<ID3D11BlendState> blendErase_;
     ComPtr<ID3D11BlendState> curBlend_;
     int blendMode_ = 0;
+    mutable ComPtr<ID3D11RenderTargetView> layerTarget_;
+    mutable ComPtr<ID3D11ShaderResourceView> layerView_;
+    mutable int layerWidth_=0, layerHeight_=0;
+    bool insideLayer_=false;
     ComPtr<ID3D11Texture2D> backdrop_;
     ComPtr<ID3D11ShaderResourceView> backdropSrv_;
     bool copyBackdrop(const SpriteInstance& quad);

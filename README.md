@@ -1,30 +1,17 @@
 # BVN
 
-我给《死神 VS 火影》写了个 Windows 运行时，目前主要用 3.3 桌面版测试。菜单、出招和判定都沿用原来的 AS3 代码。
+我写的一个 Windows 版 BVN 运行时和 SWF 编译器，主要用 3.3 桌面版测试。
 
-做改版的话，先按[改版指南](docs/modding.md#3-从全新源码准备可试打的环境)配好基础资源。以后每次改完人物，把新导出的 SWF 拖到 `BVN.exe` 上就能试招。
+## 直接用
 
-## 构建播放器
+[下载 Windows x64 便携版](https://github.com/xiaoAweiA/BVN/releases/latest/download/BVN-Windows-x64.zip) · [版本记录](https://github.com/xiaoAweiA/BVN/releases)
 
-我用的是 Windows x64、Python 3.14、VS 2022（C++ 桌面开发和 Windows SDK）和 CMake 3.20 以上版本。在项目根目录打开 PowerShell。
+解压后双击 `BVN.exe`，把自己的游戏文件夹拖进去，点「转换游戏」。完成后就能启动，无需安装 Python、CMake 或 Visual Studio。
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-cmake -S engine -B engine/build -A x64
-cmake --build engine/build --config Release --parallel 2
-```
+改完人物再选同一个文件夹。工具会一起处理外带和内嵌的 SWF，按内容跳过已编译的部分，原文件不动。只想批量编译素材也可以直接拖文件夹。
 
-## 运行 3.3
+## 自己编译
 
-把 `$game` 换成你自己的 3.3 目录，里面要有 `launch.swf`、`assets` 和 `Adobe AIR`。
+想改内核或调试 AS3，可以从[手动编译和调试](docs/development.md)开始。做人物和导入改版看[改版指南](docs/modding.md)。
 
-```powershell
-$game = "D:\Games\BVN-3.3"
-.\.venv\Scripts\python.exe compiler/bvncc.py document $game -o .\out\3.3
-.\BVN.exe --document .\out\3.3
-```
-
-以后启动只用最后一行。
-
-[编译单个 SWF](docs/modding.md#1-查看并编译一个-swf) · [开发说明](docs/development.md) · [MIT](LICENSE)
+[便携版用法](tools/portable/使用说明.md) · [打包](tools/portable/README.md) · [MIT](LICENSE)

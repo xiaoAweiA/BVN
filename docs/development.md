@@ -1,13 +1,39 @@
 # 内核开发
 
-## 构建与源码结构
+## 手动编译和调试
 
-按 [README](../README.md#构建播放器) 构建 Windows x64 播放器。若已有正在使用的 `BVN.exe`，请将新程序输出到单独目录。
+我用的是 Windows x64、Python 3.14、VS 2022（C++ 桌面开发和 Windows SDK）和 CMake 3.20 以上版本。在源码根目录打开 PowerShell。
 
 ```powershell
-cmake -S engine -B engine/build -A x64 -DBVN_PLAYER_DIR="$PWD/out/player"
+python -m venv .venv
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pip install -r requirements.txt
+cmake -S engine -B engine/build -A x64
 cmake --build engine/build --config Release --parallel 2
 ```
+
+播放器会生成在根目录。把下面的游戏路径换成自己的 3.3 桌面版目录，里面应有 `launch.swf`、`assets` 和 `Adobe AIR`。
+
+```powershell
+$game = "D:\Games\BVN-3.3"
+& $py compiler/bvncc.py document $game -o .\out\3.3 --jobs 2
+.\BVN.exe --document .\out\3.3
+```
+
+之后启动只用最后一行。只改 C++ 或 HLSL 时重新构建播放器即可。手动编译不同的资源版本时，给每份指定单独的输出目录，方便对比。想在同一份成品里增量更新人物，用[便携版](../tools/portable/使用说明.md)重新选择原目录。
+
+看一份人物带了哪些类和脚本，或单独编译它，可以用 [inspect 和 compile](modding.md#1-查看并编译一个-swf)。在 PowerShell 里打开帧统计，可以分别看到脚本、绘制和提交耗时。
+
+```powershell
+$env:BVN_HOST_PROFILE = "1"
+try {
+    .\BVN.exe --document .\out\3.3 | Tee-Object .\out\frames.log
+} finally {
+    Remove-Item Env:BVN_HOST_PROFILE -ErrorAction SilentlyContinue
+}
+```
+
+## 源码结构
 
 运行本地人物库时，程序需要找到对应的 `data` 和 `reference`。在游戏资源目录启动，或让可执行文件与这些目录放在一起。使用 `--document` 时直接指定已生成的应用目录。
 

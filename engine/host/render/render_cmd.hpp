@@ -14,6 +14,7 @@
 namespace bvn {
 
 struct RenderCommand {
+    WindowLayer windowLayer;
     std::shared_ptr<const RtColorMatrix> colorMatrix;
     std::shared_ptr<const PlaneProjection> projection;
     std::array<float,4> clipW{1,1,1,1};

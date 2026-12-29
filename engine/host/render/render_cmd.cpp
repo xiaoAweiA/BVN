@@ -236,6 +236,14 @@ void buildRenderCommands(const DisplayList& dl, const std::map<std::string, GfxP
     else if (stageTarget && !std::getenv("BVN_NO_COVERAGE"))
         dl.collectLeavesRec(dl.stage(),Movement{},1,leaves,0,DisplayList::DrawOrigin::Viewport);
     else dl.collectLeaves(leaves);
+    // Don't lose isolation if the driver cannot allocate the scratch texture.
+    // Recollect using the normal non-viewport path before emitting commands.
+    if (stageTarget && !subtree && std::any_of(leaves.begin(),leaves.end(),
+          [](const auto& leaf){ return leaf.windowLayer.owner!=0; }) &&
+        !stageTarget->ensureWindowLayer()) {
+        leaves.clear();
+        dl.collectLeaves(leaves);
+    }
     // Repeated instances share their material lookup only. Geometry,
     // masks, filters and script-controlled colors still belong to each
     // placement. Entries live for this traversal only, so a Loader swap
@@ -267,6 +275,7 @@ void buildRenderCommands(const DisplayList& dl, const std::map<std::string, GfxP
         const auto* sh=m.shape;
         const bool bitmapSymbol=m.bitmap;
         RenderCommand rc;
+        rc.windowLayer = lf.windowLayer;
         rc.charId = lf.charId;
         rc.movieId = lf.movieId;
         rc.name = std::move(lf.name);
@@ -404,6 +413,15 @@ void drawRenderCommands(D3DRenderer& ren, const std::string& /*gfxDir*/, const s
     visibility::Pass pass;
     visibility::AtlasCursor atlas;
     if (coverage && !applyCamera && cmds.size()>1) pass.prepare(ren,cmds);
+    WindowLayer layer;
+    auto transition=[&](const WindowLayer& next) {
+        if (layer.owner==next.owner) return;
+        if (layer.owner) ren.endWindowLayer(layer.blend,layer.opacity);
+        if (next.owner) ren.beginWindowLayer();
+        layer=next;
+        curBlend=-1;
+        scissorActive=false;
+    };
     for (size_t index=0;index<cmds.size();++index) {
         const auto& rc=cmds[index];
         const auto item=pass.items.empty() ? visibility::Pass::Item{} : pass.items[index];
@@ -451,6 +469,7 @@ void drawRenderCommands(D3DRenderer& ren, const std::string& /*gfxDir*/, const s
                 continue;
             }
         }
+        transition(rc.windowLayer);
         if (rc.blendMode != curBlend) {
             curBlend = rc.blendMode;
             ren.setBlendMode(curBlend);
@@ -524,6 +543,7 @@ void drawRenderCommands(D3DRenderer& ren, const std::string& /*gfxDir*/, const s
         ren.drawQuadTexUV(srv, p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y,
                           u0, v0, u1, v1, tint[0], tint[1], tint[2], tint[3], rc.projection ? rc.clipW.data() : nullptr);
     }
+    transition({});
     // Release borrowed views only after the final batch has been submitted.
     if (atlas.view || !pass.pins.empty()) ren.flushAll();
     if (scissorActive) ren.setScissor(0, 0, 0, 0, false);

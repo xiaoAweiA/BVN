@@ -5,6 +5,7 @@
 #include "bvn/gfx.hpp"
 #include "io/load_profile.hpp"
 #include "decode_image.hpp"
+#include "bvn/texture_cache.hpp"
 #include "io/timeline_prefetch.hpp"
 #include "atlas_queue.hpp"
 #include <algorithm>
@@ -139,7 +140,7 @@ struct D3DRenderer::Uploads {
             auto it=std::find_if(images.begin(),images.end(),[&](const Image& i){return i.key==job.key;});
             if (it==images.end() || it->priority) return;
             images.erase(it);
-        } else if (images.size()>=512) {
+        } else if (images.size()>=(job.priority ? 2048u : 1984u)) {
             pages.pending.erase(job.key);
             return;
         }
@@ -223,8 +224,13 @@ struct D3DRenderer::Uploads {
                     CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory));
                 UINT w=0,h=0;
                 std::vector<uint8_t> pixels;
-                if (bvn::decodePrgba(factory.Get(),image.key,image.bytes.get(),w,h,pixels,image.estimate))
+                std::vector<uint8_t> bundled;
+                auto* source=image.bytes.get();
+                if (!source && bvn::readBundledTexture(image.key,bundled)) source=&bundled;
+                if (bvn::decodePrgba(factory.Get(),image.key,source,w,h,pixels,image.estimate)) {
                     view=upload(device.Get(),w,h,pixels.data());
+                    image.estimate=pixels.size();
+                }
             }
             std::lock_guard<std::mutex> guard(lock);
             --working;
@@ -252,7 +258,7 @@ ID3D11ShaderResourceView* D3DRenderer::claimImage(const std::string& key) {
     return view ? remember(key,std::move(view),bytes) : nullptr;
 }
 
-bool D3DRenderer::prefetch(const bvn::GfxPack& pack) {
+bool D3DRenderer::prefetch(const bvn::GfxPack& pack,LoadBudget* loading) {
     if (!device_ || std::getenv("BVN_SYNC_ATLAS")) return false;
     if (!uploads_) uploads_=std::make_shared<Uploads>(device_.Get());
     // Dense pages include idle poses. The less dense sheets contain the
@@ -266,15 +272,46 @@ bool D3DRenderer::prefetch(const bvn::GfxPack& pack) {
     // BitmapData linkage can be the only way a SWF exports its artwork.
     // Count shape placements first, without counting their backing bitmaps
     // twice. Queue bitmap-only pages as well (including portrait libraries).
+    std::set<std::string> requested;
+    // A desktop export can have no BVT pages. Warm only registered movies
+    // on the upload worker. Keep larger attack art ahead of small poses.
+    const bool standalone=!loading && pack.dir.find("gfxpack_doc_")!=std::string::npos &&
+                          !std::getenv("BVN_NO_MATCH_PREFETCH");
+    size_t imageBudget=standalone ? std::min<size_t>(textureBudget_/4,256u<<20) : 0;
+    const bool warmImages=(standalone || (loading && (loading->png || loading->largePng))) &&
+                          !std::getenv("BVN_SYNC_IMAGES");
+    std::vector<Uploads::Image> hints;
     for (auto* images:{&pack.shapes,&pack.bitmaps}) {
         for (auto& [id,shape]:*images) {
             const auto& p=shape.region.displayPage();
+            if (!p && warmImages && !shape.tex.empty() &&
+                shape.w>0 && shape.h>0 && shape.w<=16384 && shape.h<=16384) {
+                const auto bytes=size_t(shape.w)*shape.h*4;
+                if (bytes>0 && bytes<=(24u<<20) && (standalone || bytes>=(512u<<10))) {
+                    auto key=pack.dir+"/"+shape.tex;
+                    if (!textures_.count(key) && requested.insert(key).second)
+                        hints.push_back({std::move(key),{},bytes,false});
+                }
+            }
             if (!p || failedPages_.count(p->key) || textures_.count(p->key)) continue;
             auto& use=perPage[p->key];
             use.page=p;
             if (images==&pack.shapes) ++use.shapeCount;
             else ++use.bitmapCount;
         }
+    }
+    std::stable_sort(hints.begin(),hints.end(),[](const auto& l,const auto& r) {
+        return l.estimate>r.estimate;
+    });
+    for (auto& hint:hints) {
+        if (loading) {
+            if (!loading->reserveImage(hint.estimate)) continue;
+            hint.priority=true;
+        } else {
+            if (hint.estimate>imageBudget) continue;
+            imageBudget-=hint.estimate;
+        }
+        uploads_->request(std::move(hint));
     }
     std::vector<Use> pages;
     for (auto& [id,use]:perPage) pages.push_back(use);
@@ -292,7 +329,22 @@ bool D3DRenderer::prefetch(const bvn::GfxPack& pack) {
     // Keep the original path for small packs and non-streaming setups.
     const bool adaptive=pages.size()>8 && !std::getenv("BVN_NO_TIMELINE_PREFETCH") &&
                         !std::getenv("BVN_NO_ADAPTIVE_WARMUP");
-    if (adaptive) budget=std::min<size_t>(budget,96u<<20);
+    if (loading) {
+        budget=std::min(loading->remaining,loading->perPack);
+        if (adaptive && budget && pages.size()>4) {
+            uploads_->allowParallelPages();
+            // Keep the dense sheets first. A single sparse cut-in may cost
+            // more to inflate than an entire set of idle poses. Give such
+            // pages time to finish before the first action can request one.
+            auto cost=[](const Use& use) {
+                const auto& p=use.page->transfer?use.page->transfer->original:use.page;
+                return uint64_t(p->bytes)*3+uint64_t(p->width)*p->height;
+            };
+            std::stable_sort(pages.begin()+4,pages.end(),[&](const Use& l,const Use& r){
+                return cost(l)>cost(r);
+            });
+        }
+    } else if (adaptive) budget=std::min<size_t>(budget,96u<<20);
     unsigned scheduled=0;
     // Avoid starving a new stage, portrait library or second player's
     // starting poses behind dozens of large, sparsely used effect sheets.
@@ -303,8 +355,8 @@ bool D3DRenderer::prefetch(const bvn::GfxPack& pack) {
         auto& p=entry.page;
         // Limit initial I/O by decoded source size even for compact GPU pages.
         const auto& src=p->transfer ? p->transfer->original : p;
-        unsigned bytes=src->width*src->height*4;
-        if (bytes>budget || (adaptive && scheduled>=4 && entry.priority()<32)) {
+        size_t bytes=size_t(src->width)*src->height*4;
+        if (bytes>budget || (!loading && adaptive && scheduled>=4 && entry.priority()<32)) {
             streaming=true;
             continue;
         }
@@ -312,6 +364,7 @@ bool D3DRenderer::prefetch(const bvn::GfxPack& pack) {
         if (first.size()<2 || pages.size()<=5) first.push_back(p);
         else uploads_->request(p,bvn::AtlasPageQueue::Priority::Background);
         budget-=bytes;
+        if (loading) loading->remaining-=bytes;
     }
     for (auto i=first.rbegin(); i!=first.rend(); ++i) uploads_->request(*i,bvn::AtlasPageQueue::Priority::Initial);
     return streaming;

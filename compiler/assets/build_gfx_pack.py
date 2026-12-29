@@ -26,6 +26,8 @@ import struct
 import sys
 import time
 import zlib
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Optional
 
@@ -411,6 +413,32 @@ def _btm_sampler(fs: FillStyle, bmp, sd: ShapeDef, scale, to_px):
     return sample
 
 
+_png_sink = ContextVar("png_sink", default=None)
+
+
+@contextmanager
+def compact_images(enabled: bool):
+    """Keep small PNGs for the ZIP writer, spilling large packs to disk."""
+    images = {}
+    remaining = 12 * 1024**2
+
+    def capture(path, data):
+        nonlocal remaining
+        name = os.path.basename(path)
+        remaining += len(images.pop(name, b""))
+        if len(data) > remaining:
+            return False
+        remaining -= len(data)
+        images[name] = data
+        return True
+
+    token = _png_sink.set(capture if enabled else None)
+    try:
+        yield images
+    finally:
+        _png_sink.reset(token)
+
+
 def _write_png(path: str, w: int, h: int, rgba: bytes, *, palette: Optional[bytes] = None) -> None:
     def chunk(tag: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
@@ -426,6 +454,9 @@ def _write_png(path: str, w: int, h: int, rgba: bytes, *, palette: Optional[byte
         png += chunk(b"tRNS", palette[3::4])
     png += chunk(b"IDAT", zlib.compress(raw, 6))
     png += chunk(b"IEND", b"")
+    sink = _png_sink.get()
+    if sink and sink(path, png):
+        return
     with open(path, "wb") as f:
         f.write(png)
 

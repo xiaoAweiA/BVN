@@ -71,7 +71,16 @@ float maskCoverage(float2 pos, bool projected, bool isVector) {
 }
 
 float4 backdropColor(float4 c, float2 pos) {
-    float3 d = backdrop.Load(int3(pos, 0)).rgb;
+    float4 dst = backdrop.Load(int3(pos, 0));
+    float3 d = dst.rgb;
+    // Isolated groups start transparent. The destination contains
+    // premultiplied RGB. Only the covered fraction participates in
+    // Lighten/Darken. The output merger adds dst * (1 - src.a).
+    if (blendMode == 22 || blendMode == 23) {
+        float3 delta = d - c.rgb * dst.a;
+        c.rgb += blendMode == 22 ? max(delta, 0) : min(delta, 0);
+        return c;
+    }
     if (blendMode == 4) c.rgb = max(0, d - c.rgb);
     else if (blendMode == 5) c.rgb = 1 - d;
     else if (blendMode == 6) c.rgb = max(d, c.rgb);

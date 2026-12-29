@@ -62,6 +62,10 @@ def prepare(jobs=2):
         if not (ROOT / "engine/build/Release" / tool).is_file():
             raise FileNotFoundError(f"缺少 {tool}，请先构建 engine/build 的 Release 版本。")
     files = [main, *sorted(BUILTIN.rglob("*.swf"))]
+    # Resolve the stock IDs first so a sibling library with a matching
+    # filename cannot claim the stock role.
+    files.extend(sorted(p for p in BUILTIN.parent.rglob("*.swf")
+                        if p != main and not p.is_relative_to(BUILTIN)))
     movies = {}
     for path in files:
         movies.setdefault(digest(path), path)

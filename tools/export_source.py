@@ -32,6 +32,7 @@ TREES = {
     "compiler": {".py", ".as", ".asx"},
     "docs": {".md"},
     "tools/native": NATIVE,
+    "tools/portable": {".py", ".cs", ".md"},
 }
 BUILD_SCRIPTS = ("tools/build_player.py", "tools/export_source.py")
 PRIVATE = re.compile(rb"(?i)(?:[a-z]:[\\/]+(?:users|vs)[\\/]+|/users/[^/]+/downloads/|BEGIN [A-Z ]*PRIVATE KEY-----)")

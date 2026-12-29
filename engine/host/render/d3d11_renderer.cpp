@@ -220,6 +220,10 @@ bool D3DRenderer::initPipeline() {
 }
 
 void D3DRenderer::shutdown() {
+    layerTarget_.Reset();
+    layerView_.Reset();
+    layerWidth_=layerHeight_=0;
+    insideLayer_=false;
     completion_.Reset();
     completionQueue_.Reset();
     completionEvent_.reset();
@@ -314,7 +318,7 @@ ID3D11ShaderResourceView* D3DRenderer::loadImage(const std::string& path, const 
         touchTexture(cached->second);
         return cached->second.srv.Get();
     }
-    if (uploads_ && encoded) if (auto view=claimImage(path)) return view;
+    if (uploads_) if (auto view=claimImage(path)) return view;
     auto& fac = imageFactory_;
     bvn::LoadProfile timing(true);
     if (!fac) CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&fac));
@@ -603,11 +607,60 @@ void D3DRenderer::clearAlphaMask() {
     maskUV_[3] = 0;
 }
 
+bool D3DRenderer::ensureWindowLayer() const {
+    if (width()==layerWidth_ && height()==layerHeight_ && layerView_ && layerTarget_) return true;
+    if (width()<=0 || height()<=0 || int64_t(width())*height()>16*1024*1024 || !device_) return false;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width=UINT(width()); td.Height=UINT(height());
+    td.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.ArraySize=td.MipLevels=td.SampleDesc.Count=1;
+    td.BindFlags=D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (FAILED(device_->CreateTexture2D(&td,nullptr,&tex)) ||
+        FAILED(device_->CreateRenderTargetView(tex.Get(),nullptr,&rtv)) ||
+        FAILED(device_->CreateShaderResourceView(tex.Get(),nullptr,&srv))) return false;
+    layerTarget_=std::move(rtv); layerView_=std::move(srv);
+    layerWidth_=width(); layerHeight_=height();
+    return true;
+}
+void D3DRenderer::beginWindowLayer() {
+    flushBatch();
+    clearAlphaMask();
+    setScissor(0,0,0,0,false);
+    const float clear[]={0,0,0,0};
+    ctx_->ClearRenderTargetView(layerTarget_.Get(),clear);
+    auto target=layerTarget_.Get();
+    ctx_->OMSetRenderTargets(1,&target,nullptr);
+    insideLayer_=true;
+}
+void D3DRenderer::endWindowLayer(int blend,float opacity) {
+    flushBatch();
+    insideLayer_=false;
+    auto parent=(offscreen_ ? offRtv_ : rtv_).Get();
+    ctx_->OMSetRenderTargets(1,&parent,nullptr);
+    clearAlphaMask();
+    setScissor(0,0,0,0,false);
+    resetColorTransform();
+    setSampling(Sampling::Point);
+    setBlendMode(blend);
+    // Use the entire target, including fractional letterbox margins. The
+    // stage scissor clips them; unprojection keeps source texels 1:1.
+    const float l=-offX_/scale_,t=-offY_/scale_;
+    const float r=(float(width())-offX_)/scale_,b=(float(height())-offY_)/scale_;
+    drawQuadTex(layerView_.Get(),l,t,r,t,r,b,l,b,1,1,1,opacity);
+    flushBatch();
+    ID3D11ShaderResourceView* empty=nullptr;
+    ctx_->PSSetShaderResources(0,1,&empty);
+    boundSrv_=curSrv_=nullptr;
+}
+
 // Flash blend modes which depend on the destination read a GPU-only snapshot.
 // Reuse a single texture and copy just the covered rectangle, never the CPU.
 bool D3DRenderer::copyBackdrop(const SpriteInstance& quad) {
     ComPtr<ID3D11Resource> target;
-    (offscreen_ ? offRtv_ : rtv_)->GetResource(&target);
+    (insideLayer_ ? layerTarget_ : (offscreen_ ? offRtv_ : rtv_))->GetResource(&target);
     auto texture = static_cast<ID3D11Texture2D*>(target.Get());
     D3D11_TEXTURE2D_DESC src{}, dst{};
     texture->GetDesc(&src);
@@ -721,6 +774,8 @@ void D3DRenderer::flushBatch() {
     }
     if (path == General || path == Backdrop)
         ctd.maskUV[7] = blendMode_ <= bvn::HardLight ? float(blendMode_) : 0;
+        if (insideLayer_ && (blendMode_==bvn::Lighten || blendMode_==bvn::Darken))
+            ctd.maskUV[7]+=16; // transparent destination, see backdropColor
     ctd.pixelArt = path == General && sampling_ == Sampling::PixelArt;
     if (hasMatrix_) {
         ctd.hasMatrix = path == General;

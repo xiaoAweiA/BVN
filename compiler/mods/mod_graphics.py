@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
-from compiler.assets.build_gfx_pack import build_gfx_pack, has_point_jpegs, has_source_surfaces, upgrade_bitmap_refs
+from compiler.assets.build_gfx_pack import build_gfx_pack, compact_images, has_point_jpegs, has_source_surfaces, upgrade_bitmap_refs
 from compiler.mods import atlas_update
 from compiler.mods import mod_bundle
 
@@ -106,18 +106,20 @@ def _build(source: Path, output: Path, digest: str, checked: str = "",
     compact = compact or (output / f"gfxpack_{key}.zip").is_file()
     with tempfile.TemporaryDirectory(dir=None if compact else output, prefix=".import-") as work:
         staging = Path(work)
-        index = build_gfx_pack(str(source), work, key, False, textures_only=True)
+        with compact_images(compact) as images:
+            index = build_gfx_pack(str(source), work, key, False, textures_only=True,
+                                   source_name=source.name if document else None)
         if index["swf_sha256"] != digest:
             raise RuntimeError("source SWF changed during import")
         stats = index["stats"]
         if stats["shape_fail"] or stats.get("bitmap_errors"):
             raise RuntimeError(f"{stats['shape_fail']} failed shapes, {stats.get('bitmap_errors', [])[:3]}")
-        if not _cached(staging, key, digest):
+        if not compact and not _cached(staging, key, digest):
             raise RuntimeError("texture index is incomplete")
         folder = staging / f"gfxpack_{key}"
         target = output / folder.name
         if compact:
-            mod_bundle.bundle(folder, target.with_suffix(".zip"), index)
+            mod_bundle.bundle(folder, target.with_suffix(".zip"), index, images=images)
             dst = target.with_suffix(".json")
             temp = dst.with_name(f".{dst.name}.{os.getpid()}.pending")
             temp.write_bytes(folder.with_suffix(".json").read_bytes())

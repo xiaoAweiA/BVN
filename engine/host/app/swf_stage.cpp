@@ -104,7 +104,20 @@ bool SwfStage::draw(D3DRenderer& renderer) {
     return !commands_.empty();
 }
 
-void SwfStage::prepareDocument(D3DRenderer& renderer,bool prefetch) {
+void SwfStage::prepareDocument(D3DRenderer& renderer,bool prefetch,int participants) {
+    const bool loading=prefetch && participants>0 && !std::getenv("BVN_NO_MATCH_PREFETCH");
+    if (warming_!=loading) {
+        warming_=loading;
+        loadingPacks_.clear();
+        if (loading) {
+            // One limit for the whole draft, including duplicates, assists
+            // and map art. Leave at least half the GPU cache for live play.
+            const size_t total=std::min<size_t>(renderer.textureBudget()/2,1024u<<20);
+            const size_t png=std::min<size_t>(total/8,64u<<20);
+            loadBudget_={total-png,std::min<size_t>((total-png)/participants,384u<<20),
+                         png-png/2,png/2};
+        }
+    }
     if (prefetch && !api_.battleImageHints.empty()) {
         // The selected character's full-size portrait and HUD bitmap can
         // be several megapixels. Decode them during LoadingStage from
@@ -143,7 +156,8 @@ void SwfStage::prepareDocument(D3DRenderer& renderer,bool prefetch) {
         auto it=packs_.find(id);
         if (it==packs_.end() || !it->second) continue;
         auto [entry,first]=scheduledPacks_.try_emplace(id,false);
-        if (first) entry->second=renderer.prefetch(*it->second) &&
+        if (loading ? loadingPacks_.insert(id).second:first)
+            entry->second=renderer.prefetch(*it->second,loading?&loadBudget_:nullptr) &&
                                    !std::getenv("BVN_NO_TIMELINE_PREFETCH");
         if (entry->second && movie.timeline && movie.id>0) {
             if (streaming_.size()<=size_t(movie.id)) streaming_.resize(movie.id+1);

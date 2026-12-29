@@ -35,7 +35,7 @@ def current(archive, pack, *, verify=False):
         return False
 
 
-def bundle(directory: Path, destination: Path, pack):
+def bundle(directory: Path, destination: Path, pack, *, images=None):
     """Write a complete archive before publishing the corresponding index."""
     required = names(pack)
     if not required:
@@ -49,7 +49,7 @@ def bundle(directory: Path, destination: Path, pack):
             for name in sorted(required):
                 if not re.fullmatch(r"tex_[bs][0-9]{1,9}\.png",name):
                     raise ValueError("unexpected texture name "+str(name))
-                dst.writestr(name,(directory/name).read_bytes())
+                dst.writestr(name, images[name] if images and name in images else (directory/name).read_bytes())
         if not current(temp,pack,verify=True):
             raise ValueError(f"incomplete texture archive {destination.name}")
         os.replace(temp,destination)

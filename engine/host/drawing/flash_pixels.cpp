@@ -1562,6 +1562,20 @@ static bool groupLayers(std::vector<DlLeaf>& layers,size_t first,int mode,
         layers.resize(first);
         return true;
     }
+    // Only a final, non-nested viewport group can be deferred. A pixel
+    // read, mask, projection, filter input or destination-sensitive operation
+    // must still observe the fully composed CPU surface in Flash order.
+    if (viewport && node && !cached && !coverage && (right-left)*(bottom-top)>=96*96 &&
+        (mode==Normal || mode==Add || mode==Lighten || mode==Darken || mode==Screen) &&
+        std::all_of(layers.begin()+first,layers.end(),[](const DlLeaf& leaf){
+            return !leaf.maskRaster && !leaf.masked && !leaf.windowLayer.owner &&
+                (leaf.blendMode==Normal || leaf.blendMode==Lighten ||
+                 leaf.blendMode==Darken || leaf.blendMode==Screen);
+        }) && !std::getenv("BVN_CPU_GROUPS")) {
+        for (size_t i=first;i<layers.size();++i)
+            layers[i].windowLayer={node->atom,mode,float(opacity)};
+        return true;
+    }
     DisplayList::Surface source;
     source.width=right-left;
     source.height=bottom-top;

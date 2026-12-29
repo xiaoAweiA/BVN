@@ -1,4 +1,7 @@
 #include "obvn_game.hpp"
+#include "render/image_read_ahead.hpp"
+#include "io/local_asset_path.hpp"
+#include <algorithm>
 #include "events/stage_keyboard.hpp"
 #include "mods/mod_assets.hpp"
 #include "bvn/json.hpp"
@@ -36,6 +39,24 @@ bool ObvnGame::bootDesktop(std::string& error) try {
     }
     desktop_=true;
     api_.applicationRoots={"content/"};
+    // Read the same mounted URL bytes early. Only the original Loader
+    // consumes them, schedules completion and constructs display objects.
+    if (api_.backgroundLoads && !std::getenv("BVN_SYNC_IMAGES") && meta.has("files")) {
+        std::vector<ImageReadAhead::Request> images;
+        for (const auto& item:meta.at("files").object) {
+            const auto& url=item.first;
+            auto dot=url.find_last_of('.');
+            if (dot==std::string::npos || url.size()-dot>5) continue;
+            auto ext=url.substr(dot);
+            for (auto& c:ext) if ('A'<=c && c<='Z') c=char(c+'a'-'A');
+            if (ext!=".png" && ext!=".jpg" && ext!=".jpeg" && ext!=".gif") continue;
+            if (desktopAssetPath(url)!=url) continue;
+            images.push_back({url,"content/"+url});
+            if (images.size()>=8192) break;
+        }
+        if (!images.empty()) api_.imageReadAhead=std::make_shared<ImageReadAhead>(
+            std::move(images),32u<<20,"data/gfxpack/portraits.bvi");
+    }
     api_.display().setAirRuntime(meta.str("airRuntime"));
     api_.setStage(api_.display().initStage(info.stageWidth,info.stageHeight));
     api_.installGlobalClasses(as3rt_get_global_object());

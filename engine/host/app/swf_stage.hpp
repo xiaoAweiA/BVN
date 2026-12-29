@@ -23,7 +23,7 @@ public:
     FlashApi& api() { return api_; }
     size_t drawDocument(D3DRenderer& renderer);
     const std::vector<RenderCommand>& lastCommands() const { return commands_; }
-    void prepareDocument(D3DRenderer& renderer,bool prefetch);
+    void prepareDocument(D3DRenderer& renderer,bool prefetch,int participants=0);
 
 private:
     FlashApi api_;
@@ -31,6 +31,9 @@ private:
     std::vector<RenderCommand> commands_;
     // Multiple Loaders can reference one pack, even in separate domains.
     size_t preparedMovies_=0,scheduledMovies_=0;
+    bool warming_=false;
+    D3DRenderer::LoadBudget loadBudget_;
+    std::set<std::string> loadingPacks_;
     std::map<std::string,bool> scheduledPacks_;
     struct Stream { const GfxPack* pack=nullptr; const RtSwfTimeline* movie=nullptr; };
     std::vector<Stream> streaming_;

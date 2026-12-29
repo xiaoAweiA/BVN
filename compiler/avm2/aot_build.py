@@ -235,8 +235,111 @@ def _class_manifest(abc, compiled, method_base, class_base, type_base, numeric_t
         }
 
 
+def _compile_bodies(mc, bodies, method_base, failed, slot_reads, rejected, strict, defer_verify_errors):
+    compiled = set()
+    for body in bodies:
+        try:
+            try:
+                mc.compile_method(body.method_index)
+            except cg.VerificationError as exc:
+                if not defer_verify_errors:
+                    raise
+                # Defer only proven AVM2 errors. Unsupported opcodes
+                # and compiler failures still stop a strict build.
+                mc.rejection_entry(body.method_index, exc.error_id)
+                error = {"errorID": exc.error_id, "offset": exc.pc,
+                         "class": mc._declaring_class(body.method_index)}
+                if isinstance(exc, cg.StackOverflowError):
+                    error.update(depth=exc.depth, maxStack=exc.limit)
+                elif isinstance(exc, cg.StackUnderflowError):
+                    error.update(depth=exc.depth, required=exc.required)
+                else:
+                    error["reason"] = FRAME_ERRORS[exc.error_id]
+                rejected[str(method_base + body.method_index)] = error
+            # Nothing in the AOT interpreter makes a direct call to a
+            # sibling LLVM function. Its symbol is looked up at run time.
+            # Freeze its IR in insertion order and release the graph now.
+            fn = mc.compiled.pop(body.method_index)
+            mc.module.globals[fn.name] = str(fn)
+            compiled.add(body.method_index)
+            if len(compiled) % 96 == 0:
+                gc.collect(1)
+        except Exception as e:  # noqa: BLE001
+            if strict:
+                raise RuntimeError(f"method {method_base + body.method_index}: {e}") from e
+            failed[method_base + body.method_index] = str(e)
+    if mc.lexicals:
+        slot_reads.extend([method_base+i, slot, kind] for i, (slot, kind) in mc.lexicals.slot_reads.items()
+                          if i in compiled and str(method_base+i) not in rejected)
+    return compiled
+
+
+def _assembly(mod, optimize, compact):
+    if optimize:
+        _lower_atoms(mod, compact=compact)
+        if compact:
+            _compact_imports(mod)
+    return str(mod)
+
+
+def _codegen(assembly, tm, optimize):
+    m = llvm.parse_assembly(assembly)
+    m.verify()
+    if optimize:
+        _optimize(m, tm)
+    return m
+
+
+def compile_unit(path, sha, name, first, stop, destination):
+    """Build a consecutive set of bodies, with access to the full ABC scope."""
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError("Source changed during compilation")
+    blocks = iter_swf_abc(raw)
+    if len(blocks) != 1:
+        raise ValueError("Expected one ABC block")
+    abc = parse_abc(blocks[0][1])
+    del raw, blocks
+    llvm.initialize_all_targets()
+    llvm.initialize_all_asmprinters()
+    rt = As3Runtime()
+    rt.install(llvm.add_symbol)
+    mod = ir.Module(name="aot_" + name)
+    prefix = ("aot_" + name + "_").replace("-", "_")
+    index = int(hashlib.sha1(name.encode("utf-8")).hexdigest()[:8], 16) & 0x7FFFFFFF
+    mc = cg.MethodCompiler(abc, rt, index, mod, prefix=prefix)
+    if os.environ.get("BVN_AOT_LINK", "1") != "0":
+        mc.lexicals = Lexicals(abc, mc._member_names)
+    reads, rejected = [], {}
+    _compile_bodies(mc, abc.method_bodies[first:stop], 0, {}, reads, rejected, True, True)
+    compact = _small_target()
+    assembly = _assembly(mod, True, compact is not None)
+    del mc, mod
+    gc.collect()
+    tm = compact or llvm.Target.from_default_triple().create_target_machine()
+    code = _codegen(assembly, tm, True)
+    destination.write_bytes(code.as_bitcode())
+    return first, stop, destination, reads, rejected
+
+
+def _link_units(units, tm):
+    # Link in the SWF's method order, independent of worker completion
+    # order. Class/script tables and the ABI stay per-movie.
+    linked = None
+    for _, _, path, _, _ in units:
+        module = llvm.parse_bitcode(path.read_bytes())
+        if module.triple != tm.triple:
+            raise ValueError("Incompatible AOT partition")
+        if linked is None:
+            linked = module
+        else:
+            linked.link_in(module)
+    linked.verify()
+    return linked
+
+
 def build(swf_rel: str, out_dir: str, id_hint: str = None, verbose: bool = True, *,
-          source_name: str = None, strict: bool = False, defer_verify_errors: bool = False) -> dict:
+          source_name: str = None, strict: bool = False, defer_verify_errors: bool = False, units=None) -> dict:
     if defer_verify_errors and not strict:
         raise ValueError("deferred verification requires strict compilation")
     swf_path = swf_rel if os.path.isabs(swf_rel) else os.path.join(ROOT, swf_rel)
@@ -246,11 +349,11 @@ def build(swf_rel: str, out_dir: str, id_hint: str = None, verbose: bool = True,
     blocks = iter_swf_abc(raw)
     del raw
     return _build_blocks(blocks, sha, swf_path, out_dir, name, verbose,
-                         source_name=source_name, strict=strict, defer_verify_errors=defer_verify_errors)
+                         source_name=source_name, strict=strict, defer_verify_errors=defer_verify_errors, units=units)
 
 
 def _build_blocks(blocks, sha, swf_path, out_dir, name, verbose, *,
-                  source_name, strict, defer_verify_errors):
+                  source_name, strict, defer_verify_errors, units=None):
     """Use the same code generator for SWF files and local corpus checks.
 
     The caller owns the block order and source digest. Corpus checks must
@@ -284,34 +387,22 @@ def _build_blocks(blocks, sha, swf_path, out_dir, name, verbose, *,
         mc.cstr_cache = strings
         if os.environ.get("BVN_AOT_LINK", "1") != "0":
             mc.lexicals = Lexicals(abc, mc._member_names)
-        compiled = set()
-        for body in abc.method_bodies:
-            try:
-                try:
-                    mc.compile_method(body.method_index)
-                except cg.VerificationError as exc:
-                    if not defer_verify_errors:
-                        raise
-                    # Defer only proven AVM2 errors. Unsupported opcodes
-                    # and compiler failures still stop a strict build.
-                    mc.rejection_entry(body.method_index, exc.error_id)
-                    error = {"errorID": exc.error_id, "offset": exc.pc,
-                             "class": mc._declaring_class(body.method_index)}
-                    if isinstance(exc, cg.StackOverflowError):
-                        error.update(depth=exc.depth, maxStack=exc.limit)
-                    elif isinstance(exc, cg.StackUnderflowError):
-                        error.update(depth=exc.depth, required=exc.required)
-                    else:
-                        error["reason"] = FRAME_ERRORS[exc.error_id]
-                    rejected[str(method_base + body.method_index)] = error
-                compiled.add(body.method_index)
-            except Exception as e:  # noqa: BLE001
-                if strict:
-                    raise RuntimeError(f"method {method_base + body.method_index}: {e}") from e
-                failed[method_base + body.method_index] = str(e)
-        if mc.lexicals:
-            slot_reads.extend([method_base+i, slot, kind] for i, (slot, kind) in mc.lexicals.slot_reads.items()
-                              if i in compiled and str(method_base+i) not in rejected)
+        if units:
+            if len(blocks) != 1 or not strict:
+                raise ValueError("A partitioned build requires one complete ABC block")
+            compiled = {body.method_index for body in abc.method_bodies}
+            expected = 0
+            for first, stop, _, reads, errors in units:
+                if first != expected or stop <= first:
+                    raise ValueError("Missing or overlapping AOT partitions")
+                expected = stop
+                slot_reads.extend(reads)
+                rejected.update(errors)
+            if expected != len(abc.method_bodies):
+                raise ValueError("Incomplete AOT partitions")
+        else:
+            compiled = _compile_bodies(mc, abc.method_bodies, method_base, failed, slot_reads,
+                                       rejected, strict, defer_verify_errors)
         total += len(abc.method_bodies)
         successful += len(compiled)
         classes.extend(_class_manifest(abc, compiled, method_base, class_base, type_base, numeric_types, slot_types, mc._member_names))
@@ -329,21 +420,15 @@ def _build_blocks(blocks, sha, swf_path, out_dir, name, verbose, *,
         type_base += len(abc.multinames)
     optimize = os.environ.get("BVN_AOT_OPT", "1") != "0"
     compact_tm = _small_target() if optimize else None
-    if optimize:
-        _lower_atoms(mod, compact=compact_tm is not None)
-        if compact_tm:
-            _compact_imports(mod)
-    # On large ABCs the Python IR graph is much larger than the linked
-    # native code. Keep only the method indices while LLVM builds its copy.
-    assembly = str(mod)
-    del mc, mod, strings
-    gc.collect()
-    m = llvm.parse_assembly(assembly)
-    del assembly
-    m.verify()
     tm = compact_tm or llvm.Target.from_default_triple().create_target_machine()
-    if optimize:
-        _optimize(m,tm)
+    if units:
+        m = _link_units(units, tm)
+    else:
+        assembly = _assembly(mod, optimize, compact_tm is not None)
+        del mc, mod, strings
+        gc.collect()
+        m = _codegen(assembly, tm, optimize)
+        del assembly
     obj = tm.emit_object(m)
     os.makedirs(out_dir, exist_ok=True)
     obj_path = os.path.join(out_dir, f"{name}.obj")

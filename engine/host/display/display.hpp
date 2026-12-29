@@ -213,6 +213,14 @@ struct DlNode {
 
 // 当前帧要展开的叶子（用于 D3D11 渲染/测试）
 struct PlaneProjection;
+// Only carried from a final viewport traversal to the window renderer.
+// Never stored on a Flash display object or in BitmapData.draw snapshots.
+struct WindowLayer {
+    uint64_t owner=0;
+    int blend=0;
+    float opacity=1;
+};
+
 struct DlLeaf {
     std::shared_ptr<const PlaneProjection> projection;
     enum class Sampling : uint8_t { Inherit, Point, Linear, VectorRect } sampling = Sampling::Inherit;
@@ -242,6 +250,7 @@ struct DlLeaf {
     bool hasScrollRect = false;
     double srX = 0, srY = 0, srW = 0, srH = 0;
     bool postFilterColor = false;
+    WindowLayer windowLayer;
     bool masked = false;                 // 位于某个 mask 之内（已按 mask 裁剪标记）
 };
 

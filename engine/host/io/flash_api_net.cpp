@@ -3,7 +3,9 @@
 #include "flash/flash_api.hpp"
 #include "bvn/as3_reflection.hpp"
 #include "flash_io.hpp"
+#include "flash_json.hpp"
 #include "flash_loader_info.hpp"
+#include "local_asset_path.hpp"
 #include "flash/flash_datetime_regex.hpp"
 #include "mods/mod_assets.hpp"
 #include "drawing/flash_filters.hpp"
@@ -63,6 +65,17 @@ static std::string importedPath(std::string rel) {
 
 template<class Buffer>
 static bool readLocalInto(const std::string& url,Buffer& out) {
+    if (FlashApi::active && !FlashApi::active->applicationRoots.empty()) {
+        auto path=desktopAssetPath(url);
+        if (path.empty()) return false;
+        try {
+            for (const auto& root:assetRoots())
+                if (readBinaryFile(root+path,out)) return true;
+        } catch (const std::filesystem::filesystem_error&) {
+            // Invalid UTF-8 in a URL is a load error, not a fatal player error.
+        }
+        return false;
+    }
     std::string rel=url;
     auto p=rel.find("://");
     if (p!=std::string::npos) rel=rel.substr(p+3);
@@ -810,20 +823,12 @@ static void jsonAppend(std::string& out, uint64_t v, int depth) {
     if (t == 3) { out += (as3rt_to_bool(v) ? "true" : "false"); return; }
     if (t == 1 || t == 2 || t == 0) {
         double d = as3rt_to_number(v);
-        if (d == (double)(long long)d && std::isfinite(d)) { char b[32]; snprintf(b, sizeof(b), "%lld", (long long)d); out += b; }
-        else { char b[32]; snprintf(b, sizeof(b), "%.17g", d); out += b; }
+        if (std::isfinite(d)) out += as3rt_to_string(v);
+        else out += "null";
         return;
     }
     if (t == 6) {
-        std::string s = as3rt_to_string(v);
-        const char BS = (char)92, Q = (char)34;
-        out += Q;
-        for (char c : s) {
-            if (c == Q || c == BS) { out += BS; out += c; }
-            else if (c == (char)10) { out += BS; out += 'n'; }
-            else out += c;
-        }
-        out += Q;
+        flashjson::quote(out,as3rt_to_string(v));
         return;
     }
     if (t == 9) {
@@ -846,7 +851,7 @@ static void jsonAppend(std::string& out, uint64_t v, int depth) {
             if (k.size() > 2 && k[0] == 'k' && k[1] == ':') continue;
             if (!first) out += ",";
             first = false;
-            out += (char)34; out += k; out += (char)34; out += ":";
+            flashjson::quote(out,k); out += ":";
             jsonAppend(out, as3rt_get_prop(v, k), depth + 1);
         }
         out += "}";
@@ -1036,10 +1041,11 @@ void flashApiInstallNet(uint64_t g) {
     bind("XMLList", "XMLList", xl);
     as3rt_set_prop(g, "XMLList", xl);
     flashApiInstallAudio(g);
-    // JSON 最小（stringify：对象/数组/字符串/数字/布尔 → JSON 文本；供 LoadingStage.build 的 5d_message 事件载荷）
+    // Same static API for the document and child ApplicationDomains.
     {
         uint64_t js = existing("JSON");
         if (as3rt_tag_of(js) != 10) js = as3rt_define_class("JSON", "Object", {});
+        as3rt_set_prop(js,"parse",as3rt_make_host_function("JSON.parse",flashjson::Reader::parse));
         as3rt_class_add_method(js, "stringify", as3rt_make_host_function("JSONStringify", FlashApi::jsonStringifyHost));
         as3rt_set_prop(g, "JSON", js);
     }
