@@ -33,6 +33,19 @@ try {
 }
 ```
 
+调试时可用 `BVN_SETTINGS_PATH` 指向单独的存档副本，避免改动常用配置。设置 `BVN_HOST_CAPTURE_DIR` 为已有的目录，可以保存前 840 帧内的定期截图。两项都支持中文和空格。
+
+```powershell
+$debugDir = New-Item -ItemType Directory -Force -Path ".\out\调试记录"
+$env:BVN_SETTINGS_PATH = Join-Path $debugDir.FullName "调试存档.sav"
+$env:BVN_HOST_CAPTURE_DIR = $debugDir.FullName
+try {
+    .\BVN.exe --document .\out\3.3 | Out-Host
+} finally {
+    Remove-Item Env:BVN_SETTINGS_PATH, Env:BVN_HOST_CAPTURE_DIR -ErrorAction SilentlyContinue
+}
+```
+
 ## 源码结构
 
 运行本地人物库时，程序需要找到对应的 `data` 和 `reference`。在游戏资源目录启动，或让可执行文件与这些目录放在一起。使用 `--document` 时直接指定已生成的应用目录。

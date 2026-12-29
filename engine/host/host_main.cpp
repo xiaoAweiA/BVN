@@ -218,7 +218,10 @@ static int runObvn(bool training, const bvn::TrainingSetup& setup, bool desktop)
         fprintf(stderr,"[audio] device unavailable, using frame clock\n");
     bvn::ObvnDisplayLifetime lifetime;
     ObvnGame game(api, 60);
-    if (const auto* profile=std::getenv("BVN_SETTINGS_PATH")) game.settingsPath(profile);
+    // Windows exposes narrow environment values in the active code page.
+    // The file API expects UTF-8, including paths supplied by debug tools.
+    if (const auto* profile=_wgetenv(L"BVN_SETTINGS_PATH"); profile && *profile)
+        game.settingsPath(std::filesystem::path(profile).u8string());
     else if (desktop && !std::getenv("BVN_HOST_AUTO")) game.settingsPath("data/user/bvnsave.sav");
     else if (!std::getenv("BVN_HOST_AUTO")) {
         const auto& mod=bvn::modProfile();
@@ -254,7 +257,7 @@ static int runObvn(bool training, const bvn::TrainingSetup& setup, bool desktop)
         CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                TIMER_MODIFY_STATE | SYNCHRONIZE), &CloseHandle);
     const char* limit = std::getenv("BVN_HOST_SECONDS");
-    const char* capture = std::getenv("BVN_HOST_CAPTURE_DIR");
+    const auto* capture = _wgetenv(L"BVN_HOST_CAPTURE_DIR");
     const char* trace = std::getenv("BVN_HOST_AUTO");
     const bool autoMode = trace != nullptr;
     const bool optionsTrace = autoMode && !training && !strcmp(trace,"options");
@@ -493,8 +496,9 @@ static int runObvn(bool training, const bvn::TrainingSetup& setup, bool desktop)
                        frames, name.c_str(), fps, count, stage.display().nodeCount());
                 previous = name;
             }
-            if (capture && frames <= 840) {
-                auto file = std::string(capture) + "/frame_" + std::to_string(frames) + ".png";
+            if (capture && *capture && frames <= 840) {
+                auto file = (std::filesystem::path(capture) /
+                             ("frame_" + std::to_string(frames) + ".png")).u8string();
                 if (!g_ren.saveBackbufferPng(file)) fprintf(stderr, "[as3] cannot save %s\n", file.c_str());
             }
         }
