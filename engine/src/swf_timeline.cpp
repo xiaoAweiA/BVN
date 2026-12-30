@@ -262,6 +262,7 @@ void applyPlacement(std::map<int, RtPlacement>& state, const RtFrameOp& op, int 
         pl.visible = op.visible;
         pl.hasCache = op.hasCache;
         pl.cacheAsBitmap = op.cacheAsBitmap;
+        pl.opaqueRGB = op.opaqueRGB;
         pl.blendMode = op.blendMode;
         pl.clipDepth = op.clipDepth;
         pl.filters = op.filters;
@@ -289,6 +290,7 @@ void applyPlacement(std::map<int, RtPlacement>& state, const RtFrameOp& op, int 
         if (op.ct.has) { pl.ct = op.ct; }
         if (op.hasVisible) { pl.visible = op.visible; pl.hasVisible = true; }
         if (op.hasCache) { pl.cacheAsBitmap=op.cacheAsBitmap; pl.hasCache=true; }
+        if (op.hasBackground) pl.opaqueRGB=op.opaqueRGB;
         if (op.hasBlend || op.blendMode) pl.blendMode = op.blendMode;
         if (op.hasClip || op.clipDepth) pl.clipDepth = op.clipDepth;
         if (op.hasRatio) pl.ratio = op.ratio;
@@ -352,7 +354,12 @@ static void parsePlace3(const uint8_t* pay, size_t len, RtFrameOp& op) {
     if (hasBlend && r.p < r.n) { op.hasBlend = true; op.blendMode = r.u8(); }
     if (hasCacheBmp) { op.cacheAsBitmap = r.u8()!=0; op.hasCache = true; }
     if (hasVisible) { op.visible = r.u8() != 0; op.hasVisible = true; }
-    if (hasOpaque) r.u32();
+    if (hasOpaque) {
+        // PlaceObject3 stores RGBA. AIR treats any nonzero alpha as opaque.
+        const auto rgba=r.u32();
+        op.hasBackground=true;
+        op.opaqueRGB=rgba>>24 ? int(((rgba&255)<<16) | (rgba&0xff00) | ((rgba>>16)&255)) : -1;
+    }
     if (hasClipActions) r.skipClipActions();
 }
 
@@ -440,6 +447,8 @@ static bool readBitmapStyles(R src, int code, RtBitmapFill& fill) {
     }
     return false;
 }
+
+#include "swf_stencil.inl"
 
 static std::vector<RtGlyphEdge> glyphOutline(const uint8_t* bytes, size_t length) {
     BitR bits(bytes, length);
@@ -650,7 +659,23 @@ static std::shared_ptr<RtSceneTable> sceneTable(R r) {
     return data;
 }
 
+struct PreviewBudget {
+    size_t tags=440000, frames=98000, placements=260000;
+    bool failed=false;
+    static bool visual(int code) {
+        switch (code) {
+            case 0: case 1: case 43:                     // frames and labels
+            case 4: case 5: case 26: case 28: case 70: case 94: // placement
+            case 39: case 2: case 22: case 32: case 83: // sprite, shape
+            case 6: case 20: case 21: case 35: case 36: case 90: // bitmap
+                return true;
+            default: return false;
+        }
+    }
+};
+
 struct Walker {
+    PreviewBudget* preview=nullptr;
     RtSwfTimeline& out;
     int version = 0;
     // 按标签出现顺序排列的本帧待处理项（op 或 remove）。SWF 中 RemoveObject2 与 PlaceObject2 常常
@@ -699,6 +724,10 @@ struct Walker {
                           [](const PendingItem& item) {return item.kind==2;}), pending.end());
         };
         while (r.p + 2 <= r.n) {
+            // Nested animation in a preview can advance at most 220 ticks.
+            // Some effects pad the end with tens of thousands of blank cels.
+            // Keep labelled body timelines seekable, bound anonymous loops.
+            if (preview && sprite && frameNo>=240 && sprite->labels.empty()) return;
             uint16_t th = r.u16();
             int code = th >> 6;
             uint32_t ln = th & 0x3F;
@@ -707,6 +736,21 @@ struct Walker {
             const uint8_t* pay = r.d + r.p;
             size_t payLen = ln;
             r.p += ln;
+            if (preview) {
+                if (preview->failed || preview->tags==0 || pending.size()>4096 || state.size()>4096) {
+                    preview->failed=true; return;
+                }
+                --preview->tags;
+                if (!PreviewBudget::visual(code) || (code==39 && sprite)) continue;
+                if (code==0 || code==1) {
+                    const size_t copies=state.size()+pending.size();
+                    if (!preview->frames || copies>preview->placements) {
+                        preview->failed=true; return;
+                    }
+                    --preview->frames;
+                    preview->placements-=copies;
+                }
+            }
             if (code == 0) {
                 // End：若已有 pending 且尚未提交对应帧，先合并进当前帧
                 if (!pending.empty() || !pendingLabels.empty() || !pendingSounds.empty()) {
@@ -717,7 +761,7 @@ struct Walker {
                     }
                     RtFrame& fr = frames.back();
                     fr.sounds.swap(pendingSounds);
-                    for (auto& it : pending) {
+                    if (!preview) for (auto& it : pending) {
                         if (it.kind == 0) fr.ops.push_back(it.op);
                         else fr.removedDepths.push_back(it.depth);
                     }
@@ -743,7 +787,7 @@ struct Walker {
                 fr.sounds.swap(pendingSounds);
                 fr.state = state;
                 fr.hasSnapshot = true;
-                for (auto& it : pending) {
+                if (!preview) for (auto& it : pending) {
                     if (it.kind == 0) fr.ops.push_back(it.op);
                     else fr.removedDepths.push_back(it.depth);
                 }
@@ -780,6 +824,12 @@ struct Walker {
             } else if (code == 43) { // FrameLabel
                 size_t labelAt = 0;
                 pendingLabels.push_back(swfCString(pay, payLen, labelAt));
+            } else if (code==78 && payLen>=3) { // DefineScalingGrid follows its sprite.
+                R sr(pay,payLen);
+                auto it=out.sprites.find(sr.u16());
+                const auto grid=sr.readRect();
+                if (it!=out.sprites.end() && sr.p<=sr.n && grid.width()>0 && grid.height()>0)
+                    it->second.scalingGrid=grid;
             } else if (code==46 || code==84) {
                 if (auto shape=readMorph(pay,payLen,code==84))
                     out.morphs[shape->id]=std::move(shape);
@@ -798,6 +848,7 @@ struct Walker {
                     }
                     RtBitmapFill fill;
                     if (readBitmapStyles(sr,code,fill)) out.bitmapFills[cid]=fill;
+                    if (!preview) retainStencil(sr,code,cid,out);
                 }
             } else if (code == 48 || code == 75) {
                 readFont(R(pay, payLen), code, out);
@@ -837,6 +888,7 @@ struct Walker {
                     sp.declaredFrames=count;
                     sp.shownFrames=0;
                     Walker sub(out, version,body,deferredImages);
+                    sub.preview=preview;
                     sub.buildFrames(pay + 4, payLen - 4, sp.frames, &sp, symbolClassPairs);
                     if (sp.frames.empty()) { RtFrame fr; fr.index = 1; sp.frames.push_back(fr); }
                     out.sprites[cid] = std::move(sp);
@@ -865,7 +917,7 @@ struct Walker {
             }
             RtFrame& fr = frames.back();
             fr.sounds.insert(fr.sounds.end(),pendingSounds.begin(),pendingSounds.end());
-            for (auto& it : pending) {
+            if (!preview) for (auto& it : pending) {
                 if (it.kind == 0) fr.ops.push_back(it.op);
                 else fr.removedDepths.push_back(it.depth);
             }
@@ -885,6 +937,20 @@ struct Walker {
 
 } // namespace
 
+bool RtSwfTimeline::stencilPath(int symbol,std::vector<RtGlyphEdge>& path,RtStencilInfo& info) const {
+    path.clear();
+    info={};
+    auto it=stencilShapes.find(symbol);
+    return it!=stencilShapes.end() && readStencil(it->second,path,info);
+}
+
+std::vector<RtGlyphEdge> RtSwfTimeline::stencilPath(int symbol) const {
+    std::vector<RtGlyphEdge> path;
+    RtStencilInfo info;
+    if (!stencilPath(symbol,path,info)) return {};
+    return path;
+}
+
 RtBounds jpegImageBounds(const uint8_t* bytes, size_t size) {
     return jpegBounds(bytes, size);
 }
@@ -897,8 +963,8 @@ void RtSwfTimeline::retainBitmap(const std::vector<uint8_t>& body,int id,const R
     else embeddedBitmaps[id]={range.tag,std::move(bytes),{}};
 }
 
-bool parseSwfTimeline(const std::vector<uint8_t>& body, RtSwfTimeline& out, std::string* err,
-                      RtBitmapIndex* deferredImages) {
+static bool readTimeline(const std::vector<uint8_t>& body,RtSwfTimeline& out,std::string* err,
+                         RtBitmapIndex* deferredImages,PreviewBudget* preview) {
     if (deferredImages) deferredImages->clear();
     out = RtSwfTimeline{};
     if (body.size() < 8) { if (err) *err = "body too small"; return false; }
@@ -917,8 +983,10 @@ bool parseSwfTimeline(const std::vector<uint8_t>& body, RtSwfTimeline& out, std:
     out.declaredFrames=int(body[p+2]) | (int(body[p+3])<<8);
     out.shownFrames=0;
     Walker w(out, 0,body,deferredImages);
+    w.preview=preview;
     std::vector<std::pair<int, int>> symPairs;
     w.buildFrames(body.data() + p + 4, body.size() - p - 4, out.topFrames, nullptr, symPairs);
+    if (preview && preview->failed) return false;
     out.frameCount = (int)out.topFrames.size();
     out.topLabels = out.topLabelScratch;
     if (out.sceneData) {
@@ -998,5 +1066,14 @@ bool parseSwfTimeline(const std::vector<uint8_t>& body, RtSwfTimeline& out, std:
     out.ok = true;
     return true;
 }
+bool parseSwfTimeline(const std::vector<uint8_t>& body,RtSwfTimeline& out,std::string* err,
+                      RtBitmapIndex* deferredImages) {
+    return readTimeline(body,out,err,deferredImages,nullptr);
+}
+bool parsePreviewFrames(const std::vector<uint8_t>& body,RtSwfTimeline& out,RtBitmapIndex& images) {
+    PreviewBudget budget;
+    return readTimeline(body,out,nullptr,&images,&budget);
+}
+
 
 } // namespace bvn

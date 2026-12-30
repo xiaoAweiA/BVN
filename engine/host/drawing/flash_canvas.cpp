@@ -14,10 +14,14 @@ DrawingContext::DrawingContext() {
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.GetAddressOf());
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                         reinterpret_cast<IUnknown**>(write.GetAddressOf()));
+    // Device fonts in AIR 19 use independent pixel advances. In particular,
+    // a kerned space after a capital can move a word to the preceding line.
+    if (write && SUCCEEDED(write->CreateTypography(&deviceText)))
+        deviceText->AddFontFeature({DWRITE_FONT_FEATURE_TAG_KERNING,0});
     CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
 }
 DrawingContext::~DrawingContext() {
-    wic.Reset(); write.Reset(); d2d.Reset();
+    wic.Reset(); deviceText.Reset(); write.Reset(); d2d.Reset();
     if (ownsCOM) CoUninitialize();
 }
 namespace {
@@ -104,12 +108,24 @@ std::shared_ptr<const Raster> Canvas::finish() {
         finished.Reset();
         if (FAILED(copy())) return {};
     }
+    // Device glyphs on AIR have denser stems than grayscale DirectWrite.
+    // Restore contrast on the coverage channel once at glyph rasterization.
+    // Retain the unpremultiplied ink color and the original logical advances.
+    static const auto coverage=[]{
+        std::array<uint8_t,256> table{};
+        for (int i=0;i<256;++i) {
+            const double a=i/255.;
+            table[i]=uint8_t(std::min(255.,std::round(255*(a+.8*a*a*a))));
+        }
+        return table;
+    }();
     for (size_t i = 0; i < pixels.size(); i += 4) {
         int a = pixels[i + 3];
         if (!a) continue;
         std::swap(pixels[i], pixels[i + 2]);
         if (a < 255) for (int k = 0; k < 3; ++k)
             pixels[i + k] = uint8_t(std::min(255, (pixels[i + k] * 255 + a / 2) / a));
+        if (deviceInk) pixels[i+3]=coverage[a];
     }
     // Only the scratch surface is shared. Each completed Raster owns its
     // pixel buffer, including when another Canvas starts on the same thread.

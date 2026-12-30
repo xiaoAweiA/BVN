@@ -176,6 +176,8 @@ class AbcFile:
     integers: list[int] = field(default_factory=list)
     uints: list[int] = field(default_factory=list)
     doubles: list[float] = field(default_factory=list)
+    floats: list[float] = field(default_factory=list)
+    float4s: list[tuple] = field(default_factory=list)
     strings: list[str] = field(default_factory=list)
     namespaces: list[tuple[int, int]] = field(default_factory=list)
     ns_sets: list[list[int]] = field(default_factory=list)
@@ -294,6 +296,11 @@ def _parse_constant_pool(r: Reader, abc: AbcFile) -> None:
     n = r.u30()
     abc.doubles = [0.0] + [struct.unpack("<d", r.bytes(8))[0] for _ in range(max(0, n - 1))]
     n = r.u30()
+    if (abc.major, abc.minor) >= (47, 16):
+        abc.floats = [float("nan")] + [struct.unpack("<f", r.bytes(4))[0] for _ in range(max(0, n - 1))]
+        n = r.u30()
+        abc.float4s = [(float("nan"),) * 4] + [struct.unpack("<4f", r.bytes(16)) for _ in range(max(0, n - 1))]
+        n = r.u30()
     abc.strings = [""] + [decode_abc_string(r.u8_array()) for _ in range(max(0, n - 1))]
     n = r.u30()
     abc.namespaces = [(0, 0)] + [(r.u8(), r.u30()) for _ in range(max(0, n - 1))]

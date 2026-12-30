@@ -23,6 +23,8 @@
 #include "game/archive_panel.hpp"
 #include <filesystem>
 #include "bvn/as3rt.hpp"
+#include "bvn/swf_reader.hpp"
+#include <fstream>
 
 using namespace bvn;
 
@@ -55,9 +57,9 @@ static bool g_playing=false, g_hand=false, g_tracking=false;
 static void queuePointer(HWND h,UINT msg,WPARAM w,LPARAM l) {
     POINT p{static_cast<short>(LOWORD(l)),static_cast<short>(HIWORD(l))};
     if (msg==WM_MOUSEWHEEL) ScreenToClient(h,&p);
-    const double scale=std::min(g_winW/800.,g_winH/600.);
+    const double scale=std::min(g_winW/double(g_ren.canvasWidth),g_winH/600.);
     if (scale<=0) return;
-    double x=(p.x-(g_winW-800*scale)*.5)/scale;
+    double x=(p.x-(g_winW-g_ren.canvasWidth*scale)*.5)/scale;
     double y=(p.y-(g_winH-600*scale)*.5)/scale;
     MouseInput input{PointerAction::Move,x,y};
     input.modifiers=((w&MK_CONTROL)?1u:0u) | ((w&MK_SHIFT)?2u:0u) | (GetKeyState(VK_MENU)<0?4u:0u);
@@ -65,7 +67,7 @@ static void queuePointer(HWND h,UINT msg,WPARAM w,LPARAM l) {
         TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,h,0};
         g_tracking=TrackMouseEvent(&track)!=FALSE;
     }
-    if (x<0 || x>=800 || y<0 || y>=600) {
+    if (x<0 || x>=g_ren.canvasWidth || y<0 || y>=600) {
         g_pointer.push_back({PointerAction::Leave});
         if (msg==WM_LBUTTONUP) g_pointer.push_back({PointerAction::Cancel});
         return;
@@ -95,7 +97,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         break;
     case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_MOUSEWHEEL:
         if (g_playing) {
-            if (msg==WM_LBUTTONDOWN) { SetFocus(h); SetCapture(h); }
+            if (msg==WM_LBUTTONDOWN && IsWindowVisible(h)) { SetFocus(h); SetCapture(h); }
             queuePointer(h,msg,w,l);
             if (msg==WM_LBUTTONUP && GetCapture()==h) ReleaseCapture();
             return 0;
@@ -177,8 +179,8 @@ static SwfStage g_stage;
 // It never moves the OS pointer, changes focus, or sends input to other apps.
 static void runOptionsTrace(int frame) {
     auto pointer=[&](double x,double y,bool click) {
-        const double scale=std::min(g_winW/800.,g_winH/600.);
-        const int px=int(std::lround((g_winW-800*scale)*.5+x*scale));
+        const double scale=std::min(g_winW/double(g_ren.canvasWidth),g_winH/600.);
+        const int px=int(std::lround((g_winW-g_ren.canvasWidth*scale)*.5+x*scale));
         const int py=int(std::lround((g_winH-600*scale)*.5+y*scale));
         const auto pos=MAKELPARAM(px,py);
         queuePointer(g_hwnd,WM_MOUSEMOVE,0,pos);
@@ -356,7 +358,7 @@ static int runObvn(bool training, const bvn::TrainingSetup& setup, bool desktop)
             std::vector<MouseInput> pending;
             pending.swap(g_pointer);
             for (const auto& event:pending)
-                if (!catalog.pointer(game,event.kind,event.x,event.y,event.wheel))
+                if (desktop || !catalog.pointer(game,event.kind,event.x,event.y,event.wheel))
                     stage.display().pointer(event.kind,event.x,event.y,event.wheel,event.modifiers);
             if (bool hand=catalog.hand() || stage.display().handCursor(); hand!=g_hand) {
                 g_hand=hand;
@@ -366,6 +368,18 @@ static int runObvn(bool training, const bvn::TrainingSetup& setup, bool desktop)
         if (autoMode && desktop) {
             // Exercise the unmodified desktop menu via Stage keyboard events.
             // The application owns selection, loading and scene transitions.
+            if (!strcmp(trace,"air-panel") && g_ren.canvasWidth>800) {
+                struct Click { int tick,x,y; };
+                static constexpr Click clicks[]={{199,1010,510},{241,920,160}};
+                for (auto event:clicks) if (event.tick==frames) {
+                    const double sc=std::min(g_winW/double(g_ren.canvasWidth),g_winH/600.);
+                    auto pos=MAKELPARAM(int((g_winW-g_ren.canvasWidth*sc)*.5+event.x*sc),
+                                        int((g_winH-600*sc)*.5+event.y*sc));
+                    queuePointer(g_hwnd,WM_MOUSEMOVE,0,pos);
+                    queuePointer(g_hwnd,WM_LBUTTONDOWN,MK_LBUTTON,pos);
+                    queuePointer(g_hwnd,WM_LBUTTONUP,0,pos);
+                }
+            }
             if (!strcmp(trace,"desktop")) {
                 auto doc=game.document();
                 if (documentTitle<0 && stage.display().numChildren(doc) &&
@@ -668,7 +682,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     RegisterClassW(&wc);
 
-    RECT rc = {0, 0, 1280, 960};
+    // Some AIR testers present two independent SWFs side by side. Use the
+    // panel's actual authored width without enlarging the game scrollRect.
+    if (desktop) {
+        std::error_code ec;
+        const auto panel=fs::path("content/assets/tester.swf");
+        const auto bytes=fs::file_size(panel,ec);
+        if (!ec && bytes && bytes<=64u<<20 && fs::is_directory("content/fightertest",ec)) {
+            std::ifstream file(panel,std::ios::binary);
+            std::vector<uint8_t> data(static_cast<size_t>(bytes));
+            SwfModuleInfo info;
+            if (file.read(reinterpret_cast<char*>(data.data()),bytes) &&
+                parseSwfModule(data.data(),data.size(),info) && info.stageHeight==600 &&
+                info.stageWidth>=100 && info.stageWidth<=600) {
+                g_ren.canvasWidth+=float(info.stageWidth);
+                g_winW=int(g_ren.canvasWidth);
+                g_winH=600;
+            }
+        }
+    }
+    RECT rc = {0, 0, g_winW, g_winH};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
     g_hwnd = CreateWindowW(L"BvnNativeHost", L"BVN", WS_OVERLAPPEDWINDOW,
                            CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
@@ -677,7 +710,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int show) {
     ShowWindow(g_hwnd, show);
     UpdateWindow(g_hwnd);
 
-    if (!g_ren.init(g_hwnd, 1280, 960)) return hostError("无法初始化 Direct3D 11，请检查显卡驱动。");
+    if (!g_ren.init(g_hwnd, g_winW, g_winH)) return hostError("无法初始化 Direct3D 11，请检查显卡驱动。");
 
     as3rt_startup();
     if (stress) {

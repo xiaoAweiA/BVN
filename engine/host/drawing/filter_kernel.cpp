@@ -444,13 +444,11 @@ static int mapSample(const uint8_t* pixel,int c) {
     return a ? (premul(pixel[c],a)*((255<<8)/a)+127)>>8 : 0;
 }
 
-// BitmapData.applyFilter clips the expanded sampling rectangle against
-// the source image. Its placement is still relative to the requested
-// source origin. A neutral map needs no sampling margin.
-void displacementBounds(const RtFilter& f,int sw,int sh,int& x,int& y,int& w,int& h,int& dx,int& dy) {
+FilterMargins displacementMargins(const RtFilter& f) {
+    if (!f.displacement) return {};
     int rx=0,ry=0;
     const auto& d=*f.displacement;
-    if (d.image && d.image->resolve() && (x || y || w<sw || h<sh)) {
+    if (d.image && d.image->resolve()) {
         auto range=[&](unsigned mask,double scale) {
             if (!scale || !(mask==1 || mask==2 || mask==4 || mask==8)) return 0;
             int c=mask==1 ? 0 : mask==2 ? 1 : mask==4 ? 2 : 3;
@@ -459,19 +457,30 @@ void displacementBounds(const RtFilter& f,int sw,int sh,int& x,int& y,int& w,int
                 auto p=d.image->rgba.data()+i;
                 extent=std::max(extent,std::abs(mapSample(p,c)-128));
             }
-            return int(extent*std::abs(scale)/256);
+            return int(std::min(32767.,extent*std::abs(scale)/256));
         };
         rx=range(d.componentX,d.scaleX);
         ry=range(d.componentY,d.scaleY);
     }
-    auto adjust=[](int& origin,int& size,int& dest,int limit,int radius) {
-        int start=std::clamp(origin-radius,0,limit);
-        int end=std::clamp(origin+size+radius,0,limit);
-        dest+=start-origin-std::min(radius,origin);
+    return {rx,ry,rx,ry};
+}
+
+// Inner effects and displacement sample an expanded area clipped to the
+// bitmap. AIR offsets the output both for the extra samples and for the
+// shift in source origin. Offset shadows can have asymmetric margins.
+void boundedFilterRegion(FilterMargins pad,int sw,int sh,int& x,int& y,int& w,int& h,int& dx,int& dy) {
+    auto adjust=[](int& origin,int& size,int& dest,int limit,int before,int after) {
+        int start=std::clamp(origin-before,0,limit);
+        int end=std::clamp(origin+size+after,0,limit);
+        dest+=start-origin-std::min(before,origin);
         origin=start; size=end-start;
     };
-    adjust(x,w,dx,sw,rx);
-    adjust(y,h,dy,sh,ry);
+    adjust(x,w,dx,sw,pad.left,pad.right);
+    adjust(y,h,dy,sh,pad.top,pad.bottom);
+}
+void displacementBounds(const RtFilter& f,int sw,int sh,int& x,int& y,int& w,int& h,int& dx,int& dy) {
+    const auto pad=(x || y || w<sw || h<sh) ? displacementMargins(f) : FilterMargins{};
+    boundedFilterRegion(pad,sw,sh,x,y,w,h,dx,dy);
 }
 
 // Flash displaces in bitmap coordinates, then interpolates the four
@@ -556,7 +565,11 @@ void displaceRegion(Raster& dest,const Raster& source,int sx,int sy,const RtFilt
 }
 
 FilterMargins filterMargins(const RtFilter& f) {
-    if (f.type==RtFilter::ColorMatrix || f.type==RtFilter::Displacement || f.inner) return {};
+    // Inner filters never enlarge the on-stage object.
+    return f.inner ? FilterMargins{} : bitmapFilterMargins(f);
+}
+FilterMargins bitmapFilterMargins(const RtFilter& f) {
+    if (f.type==RtFilter::ColorMatrix || f.type==RtFilter::Displacement) return {};
     if (f.type==RtFilter::Convolution)
         return {f.matrixX/2,f.matrixY/2,f.matrixX/2,f.matrixY/2};
     int bx=spread(f.blurX,f.quality,f.type!=RtFilter::Blur);

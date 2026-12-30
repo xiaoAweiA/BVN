@@ -4,6 +4,7 @@
 #include "flash_loader_info.hpp"
 #include "flash/flash_api.hpp"
 #include <algorithm>
+#include "bvn/swf_reader.hpp"
 
 namespace bvn {
 namespace {
@@ -20,6 +21,25 @@ Atom metadata(Atom self,int,Atom*) {
     if (as3rt_tag_of(value)==5)
         as3rt_raise_error("Error","Error #2099: The loading object is not sufficiently loaded.");
     return value;
+}
+Atom loaderBytes(Atom self,int,Atom*) {
+    auto data=as3rt_get_own_prop(self,"__info_stream");
+    if (as3rt_tag_of(data)!=7) return as3rt_null();
+    auto bytes=flashApiSnapshotBytes(data);
+    if (!bytes) return as3rt_null();
+    auto result=make("ByteArray");
+    FlashApi::byteArrayCtorHost(result,0,nullptr);
+    if (bytes->size()>=8 && (*bytes)[0]!='F') {
+        auto payload=std::make_shared<std::vector<uint8_t>>();
+        if (decompressSwf(bytes->data(),bytes->size(),nullptr,nullptr,*payload)) {
+            payload->insert(payload->begin(),bytes->begin(),bytes->begin()+8);
+            (*payload)[0]='F';
+            flashApiShareFullBytes(result,payload);
+            return result;
+        }
+    }
+    flashApiShareFullBytes(result,std::const_pointer_cast<std::vector<uint8_t>>(bytes));
+    return result;
 }
 Atom loaderURL(Atom self,int,Atom*) {
     auto url=as3rt_get_own_prop(self,"__info_loaderURL");
@@ -50,6 +70,7 @@ Atom uncaughtClone(Atom self,int,Atom*) {
 
 void installLoaderInfoClasses(Atom globalObject) {
     auto info=as3rt_class_get("LoaderInfo");
+    as3rt_class_add_getter(info,"bytes",as3rt_make_host_function("bytes",loaderBytes));
     as3rt_class_add_getter(info,"loaderURL",as3rt_make_host_function("loaderURL",loaderURL));
     auto add=[&](int i,auto fn) {
         as3rt_class_add_getter(info,names[i],as3rt_make_host_function(names[i],fn));
@@ -74,7 +95,7 @@ void installLoaderInfoClasses(Atom globalObject) {
 
 void resetLoaderInfo(Atom info) {
     for (auto key:names) as3rt_set_prop(info,std::string("__info_")+key,as3rt_undefined());
-    for (auto key:{"content","contentType","url","applicationDomain"})
+    for (auto key:{"content","contentType","url","applicationDomain","__info_stream"})
         as3rt_set_prop(info,key,as3rt_null());
     for (auto key:{"bytesLoaded","bytesTotal"}) as3rt_set_prop(info,key,as3rt_int(0));
 }
@@ -112,6 +133,10 @@ void setLoaderMetadata(Atom info,int domain,const std::string& url,size_t length
 }
 
 Atom displayLoaderInfo(const DlNode& node) {
+    if (node.atom==node.stageAtom) {
+        auto info=as3rt_get_own_prop(node.atom,"__loaderInfo");
+        if (as3rt_tag_of(info)==7) return info;
+    }
     if (node.rootAtom) {
         auto info=as3rt_get_own_prop(node.rootAtom,"__loaderInfo");
         if (as3rt_tag_of(info)==7) return info;

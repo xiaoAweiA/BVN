@@ -370,6 +370,7 @@ uint64_t thresholdPixels(uint64_t self,int argc,uint64_t* a) {
     });
     int hits=0;
     for (const auto& counter:counts) hits+=counter.value;
+    if (!b.to->transparent && (copy || (hits && (color>>24)!=255))) b.to->rawAlpha=true;
     return as3rt_int(hits);
 }
 

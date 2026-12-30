@@ -2,7 +2,7 @@
 
 ## 手动编译和调试
 
-我用的是 Windows x64、Python 3.14、VS 2022（C++ 桌面开发和 Windows SDK）和 CMake 3.20 以上版本。在源码根目录打开 PowerShell。
+在 Windows x64 上准备 Python 3.14、Visual Studio 2022（C++ 桌面开发和 Windows SDK）以及 CMake 3.20 或更高版本。在源码根目录打开 PowerShell。
 
 ```powershell
 python -m venv .venv

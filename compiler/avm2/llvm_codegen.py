@@ -58,12 +58,14 @@ class StackOverflowError(VerificationError):
         super().__init__(1023, pc, f"VerifyError #1023 at {pc}: stack depth {depth} exceeds max_stack {limit}")
 
 
-_CALL_OPS = {"callproperty", "callpropvoid", "callproplex", "call", "constructprop",
+_MOPS = {"li8", "li16", "li32", "lf32", "lf64", "si8", "si16", "si32", "sf32", "sf64", "lf32x4", "sf32x4"}
+_FLOAT_OPS = {"lf32x4", "sf32x4", "pushfloat", "pushfloat4", "convert_f", "convert_f4", "unplus"}
+_CALL_OPS = {"callstatic", "callmethod", "callproperty", "callpropvoid", "callproplex", "call", "constructprop",
              "constructsuper", "construct", "applytype", "callsuper", "callsupervoid"}
 _NAME_OPS = {"getproperty", "setproperty", "initproperty", "getdescendants", "deleteproperty",
              "findpropstrict", "findproperty", "callproperty", "callpropvoid", "callproplex",
              "constructprop", "getsuper", "setsuper", "callsuper", "callsupervoid"}
-_NO_RESULT = {"nop", "bkpt", "label", "debug", "debugline", "debugfile", "timestamp", "jump",
+_NO_RESULT = {"si8", "si16", "si32", "sf32", "sf64", "sf32x4", "bkptline", "nop", "bkpt", "label", "debug", "debugline", "debugfile", "timestamp", "jump",
               "lookupswitch", "throw", "returnvoid", "returnvalue", "pushwith", "pushscope",
               "popscope", "kill", "pop", "dxns", "dxnslate", "inclocal", "inclocal_i",
               "declocal", "declocal_i", "initproperty", "constructsuper", "callpropvoid", "callsupervoid"}
@@ -450,7 +452,18 @@ def verify_stack(abc, body, blocks, hints=None, handlers=None):
             name, args = ins.name, ins.operands
             spec = OPCODES.get(ins.opcode)
             if not spec or not spec[0] or spec[1] < 0:
-                raise CodegenError(f"unsupported opcode {name} at {ins.offset}")
+                raise VerificationError(1011, ins.offset)
+            if name in _FLOAT_OPS:
+                if (abc.major, abc.minor) < (47, 16):
+                    raise VerificationError(1011, ins.offset)
+                if name in ("pushfloat", "pushfloat4"):
+                    pool = abc.floats if name == "pushfloat" else abc.float4s
+                    if not 0 < args[0] < len(pool):
+                        raise VerificationError(1032, ins.offset)
+            if name == "getouterscope" and args[0] >= body.init_scope_depth:
+                raise VerificationError(1019, ins.offset)
+            if name == "callstatic" and args[0] >= len(abc.methods):
+                raise VerificationError(1107, ins.offset)
             # The table gives the static delta. Additional arguments, literal
             # entries and runtime namespaces/names are consumed separately.
             delta = spec[2]
@@ -470,6 +483,9 @@ def verify_stack(abc, body, blocks, hints=None, handlers=None):
                 raise StackUnderflowError(ins.offset, depth - delta, produces - delta)
             if depth > body.max_stack:
                 raise StackOverflowError(ins.offset, depth, body.max_stack)
+            if name == "callmethod":
+                # AVMPlus rejects early binding by dispatch id in external ABC.
+                raise VerificationError(1051 if args[0] else 1072, ins.offset)
             if 0xd0 <= ins.opcode <= 0xd7:
                 if (ins.opcode & 3) >= body.local_count:
                     raise VerificationError(1025, ins.offset)
@@ -647,6 +663,12 @@ class MethodCompiler:
         # A public Multiname with only one explicit package has the same
         # lookup as its QName. Preserve that package for class references:
         # embedded source libraries often repeat short timeline names.
+        self.block_index = 0
+        self._exported_slots = {}
+        for script in abc.scripts:
+            for tr in script.traits:
+                if tr.kind in (0, 1, 5, 6):
+                    self._exported_slots.setdefault(abc.mn_name(tr.name), []).append(tr.name)
         self._class_names = {}
         self._member_names = member_names(abc)
         self._call_traits = _CallTraits(abc)
@@ -954,6 +976,49 @@ class MethodCompiler:
     def _is_reference(self, idx):
         return idx and self.mn_name(idx) not in (*self._scalar_types, "", "*", "void")
 
+    def late_namespace(self, idx):
+        # Private namespace identity includes both the ABC ordinal and the
+        # namespace pool index, even for two empty URIs in the same movie.
+        group = self.abc.mn_at(idx).get("ns_set", 0)
+        if not 0 < group < len(self.abc.ns_sets):
+            return ""
+        names = []
+        for entry in self.abc.ns_sets[group]:
+            kind, value = self.abc.namespaces[entry]
+            if kind == 5:
+                names.append(f"\x05{self.prefix}#{self.block_index}:{entry}")
+            elif kind not in (0x16, 8) or self.abc.str_at(value):
+                names.append(chr(0x18 if kind == 0x1a else kind) + self.abc.str_at(value))
+        return "\x1e".join(names)
+
+    def lexical_name(self, idx: int) -> str:
+        # Package variables are often defined in another DoABC. Qualify
+        # single-package lexical lookups without changing receiver members.
+        mn = self.abc.mn_at(idx)
+        group = mn.get("ns_set", 0)
+        if mn.get("kind") == 0x09 and 0 < group < len(self.abc.ns_sets):
+            choices = self.abc.ns_sets[group]
+            local = {self.abc.mn_qname(i) for i in self._exported_slots.get(self.abc.mn_name(idx), ())
+                     if self.abc.mn_at(i).get("ns") in choices}
+            if len(local) == 1:
+                return next(iter(local))
+            if len(choices) == 1 and 0 < choices[0] < len(self.abc.namespaces):
+                kind, index = self.abc.namespaces[choices[0]]
+                package = self.abc.str_at(index)
+                if package and kind in (0x16, 0x17):
+                    return package + ":" + self.abc.mn_name(idx)
+        return self.mn_name(idx)
+
+    def script_member(self, idx):
+        # A Multiname can resolve to a package slot on the script global,
+        # but still name an ordinary instance member on a different receiver.
+        if self.abc.mn_at(idx).get("kind") != 0x09:
+            return ""
+        if self.abc.mn_name(idx) not in self._exported_slots:
+            return ""
+        key = self.lexical_name(idx)
+        return key if key != self.mn_name(idx) else ""
+
     def namespace_export(self, idx: int) -> str:
         mn = self.abc.mn_at(idx)
         if "ns_set" not in mn or not self._namespace_exports:
@@ -1127,7 +1192,7 @@ class MethodCompiler:
         if any(i.name in ("dxns", "dxnslate") for block in ir_method.blocks.values() for i in block.instrs):
             self._dxns = b.alloca(I64, name="dxns")
         needs_scope = any(
-            ins.name in {"getscopeobject", "newfunction", "pushwith", "newcatch"}
+            ins.name in {"getscopeobject", "getouterscope", "newfunction", "pushwith", "newcatch"}
             or (ins.name in {"getlex", "findpropstrict", "findproperty"}
                 and ins.offset not in self._cur_plan)
             for block in ir_method.blocks.values() for ins in block.instrs
@@ -1387,7 +1452,7 @@ class MethodCompiler:
         else:
             b.ret(und)
 
-        SKIP = {"debugline", "debugfile", "debug", "label", "nop", "bkpt", "timestamp"}
+        SKIP = {"bkptline", "debugline", "debugfile", "debug", "label", "nop", "bkpt", "timestamp"}
         # Handler order is the ABC exception table order, including when
         # ranges overlap. The first type match receives the thrown atom.
         exc_handlers = []
@@ -1398,7 +1463,8 @@ class MethodCompiler:
         protected_return = self.abc.mn_qname(mi.return_type) if exc_handlers else None
         exc_fn_pending = self.fn("bvnrt_exception_pending", I32, [])
         exc_fn_take = self.fn("bvnrt_exception_take", I64, [])
-        MAY_THROW = {"callproperty", "callpropvoid", "callproplex", "call", "constructprop", "construct",
+        MAY_THROW = _MOPS | {"esc_xattr", "esc_xelem", "finddef", "callstatic", "getouterscope",
+                     "sxi1", "sxi8", "sxi16", "convert_f", "unplus", "convert_f4", "callproperty", "callpropvoid", "callproplex", "call", "constructprop", "construct",
                      "constructsuper", "getsuper", "setsuper", "callsuper", "callsupervoid",
                      "throw", "getproperty", "getproperty_dyn", "setproperty", "applytype",
                      "initproperty", "deleteproperty", "getdescendants", "checkfilter", "dxnslate",
@@ -1633,7 +1699,9 @@ class MethodCompiler:
                 return b.call(qualify, [pop(), key]), "_dyn"
             if late:
                 return pop(), "_dyn"
-            return self.cstr_i8(b, self.mn_name(op[0])), ""
+            key = (self.lexical_name(op[0]) if name in ("findpropstrict", "findproperty", "finddef")
+                   else self.mn_name(op[0]))
+            return self.cstr_i8(b, key), ""
 
         if name in ("getlocal",):
             push(b.load(b.gep(locals_buf, [ir.Constant(I32, 0), ir.Constant(I32, op[0])])))
@@ -1654,6 +1722,25 @@ class MethodCompiler:
             push(self._int_atom(b, self.abc.integers[op[0]]))
         elif name == "pushuint":
             push(self._int_atom(b, self.abc.uints[op[0]], True))
+        elif name == "pushfloat":
+            push(ir.Constant(I64, from_double(self.abc.floats[op[0]])))
+        elif name == "pushfloat4":
+            lanes = [ir.Constant(I64, from_double(x)) for x in self.abc.float4s[op[0]]]
+            push(b.call(self.fn("bvnrt_float4", I64, [I64] * 4), lanes))
+        elif name in _MOPS:
+            addr = pop()
+            val = pop() if name.startswith("s") else ir.Constant(I64, 0)
+            result = b.call(self.fn("bvnrt_memory_op", I64, [I32, I64, I64]),
+                            [ir.Constant(I32, ins.opcode), addr, val])
+            if name.startswith("l"):
+                push(result)
+        elif name in ("sxi1", "sxi8", "sxi16"):
+            value = b.call(self.fn("bvnrt_to_i32", I32, [I64]), [pop()])
+            narrow = b.trunc(value, ir.IntType(int(name[3:])))
+            push(b.call(self.fn("bvnrt_push_int", I64, [I32]), [b.sext(narrow, I32)]))
+        elif name in ("convert_f", "convert_f4", "unplus", "esc_xelem", "esc_xattr"):
+            push(b.call(self.fn("bvnrt_extended_conversion", I64, [I32, I64]),
+                        [ir.Constant(I32, ins.opcode), pop()]))
         elif name == "pushdouble":
             d = self.abc.doubles[op[0]]
             push(ir.Constant(I64, from_double(d)))
@@ -1707,6 +1794,15 @@ class MethodCompiler:
                 b.store(b.sub(i, ir.Constant(I32, 1)), scope_sp)
         elif name == "getglobalscope":
             push(b.call(self.fn("bvnrt_get_global", I64, []), []))
+        elif name == "getouterscope":
+            value = b.call(self.fn("bvnrt_outer_scope", I64, [I32, I32, I32, PTRI]),
+                           [ir.Constant(I32, op[0]), ir.Constant(I32, self._cur_body.init_scope_depth),
+                            self._scope_base, b.bitcast(scope_stk, PTRI)])
+            push(self._scope_marker(b, value, WITH_BOX))
+        elif name == "finddef":
+            push(b.call(self.fn("bvnrt_find_prop_holder", I64, [I32, PTR, PTRI, I32]),
+                        [ir.Constant(I32, 0), self.cstr_i8(b, self.mn_name(op[0])),
+                         ir.Constant(PTRI, None), ir.Constant(I32, 1)]))
         elif name == "getscopeobject":
             # AVM2: getscopeobject index -> scopeBase[index]（自栈底 0 起，非自顶向下）
             depth = op[0] if op else 0
@@ -1742,7 +1838,7 @@ class MethodCompiler:
                 push(b.call(self.fn("bvnrt_get_global", I64, []), []))
         elif name == "getlex":
             # 沿作用域链查找名字；找不到回退全局。
-            nm = self.cstr_i8(_cur, self.mn_name(op[0]))
+            nm = self.cstr_i8(_cur, self.lexical_name(op[0]))
             if scope_stk is not None:
                 cnt = b.load(scope_sp)
                 arr = b.bitcast(scope_stk, PTRI)
@@ -1791,14 +1887,26 @@ class MethodCompiler:
                             [pop(), field, key, b.load(self._dxns)]))
             elif kind in (0x0F, 0x10, 0x11, 0x12, 0x1B, 0x1C):
                 key, _ = property_name()
-                push(b.call(self.fn("bvnrt_get_property_dyn", I64, [I64, I64]), [pop(), key]))
+                allowed = self.late_namespace(op[0]) if kind == 0x1b else ""
+                if allowed:
+                    push(b.call(self.fn("bvnrt_get_scoped", I64, [I64, I64, PTR]),
+                                [pop(), key, self.cstr_i8(b, allowed)]))
+                else:
+                    push(b.call(self.fn("bvnrt_get_property_dyn", I64, [I64, I64]), [pop(), key]))
             elif kind in (0x0D, 0x0E):
                 # E4X 属性访问（MultinameA / QNameA）：xml.@id → 以 "@id" 传给运行时
                 obj = pop()
                 push(b.call(self.fn("bvnrt_get_property", I64, [I64, PTR]), [obj, self.cstr_i8(_cur, "@" + self.mn_name(op[0]))]))
             else:
                 obj = pop()
-                push(self._property_read(b, obj, self.mn_name(op[0]), previous))
+                qualified = self.script_member(op[0])
+                if qualified:
+                    glob = b.call(self.fn("bvnrt_get_global", I64, []), [])
+                    key = b.select(b.icmp_unsigned("==", obj, glob), self.cstr_i8(b, qualified),
+                                   self.cstr_i8(b, self.mn_name(op[0])))
+                    push(b.call(self.fn("bvnrt_get_property_chain", I64, [I64, PTR]), [obj, key]))
+                else:
+                    push(self._property_read(b, obj, self.mn_name(op[0]), previous))
         elif name in ("setproperty", "initproperty"):
             # Initializers can populate a const. An ordinary assignment to
             # the same receiver and name must raise ReferenceError #1074.
@@ -1807,7 +1915,12 @@ class MethodCompiler:
             if kind in (0x0F, 0x10, 0x11, 0x12, 0x1B, 0x1C):
                 val = pop()
                 key, _ = property_name()
-                b.call(self.fn("bvnrt_set_property_dyn", VOID, [I64, I64, I64]), [pop(), key, val])
+                allowed = self.late_namespace(op[0]) if kind == 0x1b else ""
+                if allowed:
+                    b.call(self.fn("bvnrt_set_scoped", VOID, [I64, I64, I64, PTR, I32]),
+                           [pop(), key, val, self.cstr_i8(b, allowed), ir.Constant(I32, int(name == "initproperty"))])
+                else:
+                    b.call(self.fn(store_name + "_dyn", VOID, [I64, I64, I64]), [pop(), key, val])
             elif kind in (0x0D, 0x0E):
                 val = pop(); obj = pop()
                 b.call(self.fn(store_name, VOID, [I64, PTR, I64]), [obj, self.cstr_i8(_cur, "@" + self.mn_name(op[0])), val])
@@ -1845,6 +1958,10 @@ class MethodCompiler:
                 args.reverse()
             nm, suffix = property_name()
             base = pop()
+            qualified = self.script_member(op[0]) if not suffix else ""
+            if qualified:
+                glob = b.call(self.fn("bvnrt_get_global", I64, []), [])
+                nm = b.select(b.icmp_unsigned("==", base, glob), self.cstr_i8(b, qualified), nm)
             checked_cast = None if pairs else self._prepare_product_cast(b, ins, base, args)
             if ins.offset in self._rest_calls:
                 count=self.abc.methods[self._cur_body.method_index].param_count
@@ -1893,6 +2010,13 @@ class MethodCompiler:
             if name != "callpropvoid":
                 self._finish_product_cast(b, ins, checked_cast, res)
                 push(res)
+        elif name == "callstatic":
+            argc = op[1]
+            args = [pop() for _ in range(argc)][::-1]
+            receiver = pop()
+            symbol = self.cstr_i8(b, f"{self.prefix}m{self.method_base + op[0]}")
+            push(b.call(self.fn("bvnrt_call_static", I64, [PTR, I64, I32, PTRI]),
+                        [symbol, receiver, ir.Constant(I32, argc), alloc_argv(args)]))
         elif name == "call":
             argc = op[0]
             args = [pop() for _ in range(argc)]
@@ -2249,6 +2373,7 @@ class MethodCompiler:
             push(b.call(self.fn("bvnrt_get_class", I64, [I32, I32]),
                         [ir.Constant(I32, self.abc_index), ir.Constant(I32, self.class_base + op[0])]))
         elif name == "kill":
-            pass
+            empty = b.call(self.fn("bvnrt_push_undefined", I64, []), [])
+            b.store(empty, b.gep(locals_buf, [ir.Constant(I32, 0), ir.Constant(I32, op[0])]))
         else:
             raise CodegenError(f"unsupported opcode {name}@{ins.offset}")

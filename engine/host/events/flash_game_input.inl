@@ -157,7 +157,7 @@ void installGameInput(Atom global) {
     as3rt_class_field(event,"device",As3Field::ReadOnly);
     constants(event,{{"DEVICE_ADDED","deviceAdded"},{"DEVICE_REMOVED","deviceRemoved"},
                      {"DEVICE_UNUSABLE","deviceUnusable"}});
-    auto device=define(global,"flash.ui","GameInputDevice","EventDispatcher",passiveInput);
+    auto device=define(global,"flash.ui","GameInputDevice","Object",passiveInput);
     as3rt_set_prop(device,"MAX_BUFFER_SIZE",as3rt_int(int(maxGameSamples)));
     as3rt_class_read_only(device,"MAX_BUFFER_SIZE");
     for (auto key:{"id","name","numControls","enabled","sampleInterval"})

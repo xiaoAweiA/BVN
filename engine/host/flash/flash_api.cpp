@@ -2,6 +2,7 @@
 // 目标：让原版 SWF 的 AS3 类（title stg_title 等）经 AOT 真实执行（构造器 → addFrameScript → 帧脚本
 // stop/dispatchEvent(new Event(Event.COMPLETE))），并把显示对象接入 DisplayList。
 #include "flash_api.hpp"
+#include "bvn/domain_memory.hpp"
 #include "events/event_state.hpp"
 #include "display/display_twips.hpp"
 #include "media/flash_video.hpp"
@@ -310,6 +311,8 @@ void installTimerClasses() {
     bind("running",[](TimerAtom s,int,TimerAtom*){return as3rt_get_own_prop(s,kRunning);},timerReadOnly);
 }
 } // namespace
+#include "flash_constants.inl"
+
 void FlashApi::installGlobalClasses(uint64_t globalObj) {
     if (installed_) return;
     installed_ = true;
@@ -400,6 +403,7 @@ void FlashApi::installGlobalClasses(uint64_t globalObj) {
             struct BM { const char* n; uint64_t (*f)(uint64_t, int, uint64_t*); };
             static const BM bm[] = {
                 {"writeBytes", byteArrayWriteBytes}, {"readBytes", byteArrayReadBytes},
+                {"writeMultiByte", byteArrayWriteMultiByte}, {"readMultiByte", byteArrayReadMultiByte},
                 {"writeUTF", byteArrayWriteUTF}, {"writeUTFBytes", byteArrayWriteUTFBytes},
                 {"readUTF", byteArrayReadUTF}, {"writeInt", byteArrayWriteInt}, {"readInt", byteArrayReadInt},
                 {"writeShort", byteArrayWriteShort}, {"readShort", byteArrayReadShort}, {"writeByte", byteArrayWriteByte},
@@ -452,6 +456,7 @@ void FlashApi::installGlobalClasses(uint64_t globalObj) {
             as3rt_class_set_ctor(ad, as3rt_make_host_function("ApplicationDomainCtor", applicationDomainCtorHost));
             addClassMethod(ad, "getDefinition", as3rt_make_host_function("adGetDefinition", appDomainGetDefinitionHost));
             addClassMethod(ad, "hasDefinition", as3rt_make_host_function("adHasDefinition", appDomainHasDefinitionHost));
+            installDomainMemory(ad);
             bindClass("ApplicationDomain", "flash.system", ad);
             // AIR creates a fresh wrapper for each read. The underlying domain
             // belongs to the currently executing method, including closures.
@@ -618,6 +623,25 @@ void FlashApi::installGlobalClasses(uint64_t globalObj) {
                        as3rt_class_get("MouseEvent"),as3rt_class_get("TouchEvent"));
     as3rt_class_add_method(as3rt_class_get("Stage"),"invalidate",as3rt_make_host_function("invalidate",invalidateStage));
     flashApiInstallGlobals(globalObj ? globalObj : as3rt_get_global_object());
+    installLiteralClasses(globalObj ? globalObj : as3rt_get_global_object());
+    as3rt_class_add_method(as3rt_class_get("ContextMenuEvent"),"toString",
+        as3rt_make_host_function("toString",+[](uint64_t self,int,uint64_t*) {
+            return eventText(self,"ContextMenuEvent",{"mouseTarget","contextMenuOwner"});
+        }));
+    as3rt_class_add_method(as3rt_class_get("IMEEvent"),"toString",
+        as3rt_make_host_function("toString",+[](uint64_t self,int,uint64_t*) {
+            return eventText(self,"IMEEvent",{"text","imeClient"});
+        }));
+    as3rt_set_prop(as3rt_class_get("Event"),"BROWSER_ZOOM_CHANGE",as3rt_make_string("browserZoomChange"));
+    if (as3rt_air_major()>=51) {
+        as3rt_set_prop(as3rt_class_get("DataEvent"),"WEBVIEW_MESSAGE",as3rt_make_string("webViewMessage"));
+        as3rt_set_prop(as3rt_class_get("MouseEvent"),"MOUSE_WHEEL_HORIZONTAL",as3rt_make_string("mouseWheelHorizontal"));
+        as3rt_set_prop(as3rt_class_get("SecurityErrorEvent"),"CERTIFICATE_ERROR",as3rt_make_string("certificateError"));
+        auto keyboard=as3rt_class_get("Keyboard");
+        as3rt_set_prop(keyboard,"F24",as3rt_pack(2,135));
+        as3rt_set_prop(keyboard,"FUNCTION",as3rt_pack(2,14));
+        as3rt_set_prop(keyboard,"KEYNAME_PLAYPAUSE",as3rt_make_string("PlayPause"));
+    }
 }
 
 // ---- 全局函数 host ----

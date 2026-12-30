@@ -3,6 +3,9 @@
 // ByteArray survive a native write or a call back into a class constructor.
 #include "flash/flash_api.hpp"
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include "bvn/sha256.hpp"
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -626,11 +629,81 @@ Atom writeObject(Atom self,int argc,Atom* argv) {
     }
     return as3rt_undefined();
 }
+// Local storage lives under the imported game. The script name and
+// localPath are keys, never file paths. Keep live objects on the class so
+// references participate in the ordinary AVM2 lifetime and reset.
+static std::filesystem::path sharedPath(Atom self) {
+    const auto id=as3rt_to_string(as3rt_get_own_prop(self,"__localId"));
+    if (id.size()!=64 || id.find_first_not_of("0123456789abcdef")!=std::string::npos) return {};
+    return std::filesystem::path("data")/"local"/(id+".amf");
+}
+static Atom flushLocal(Atom self,int,Atom*) {
+    auto path=sharedPath(self);
+    if (path.empty()) return as3rt_undefined();
+    try {
+        Writer writer;
+        writer.value(as3rt_get_prop(self,"data"),true,0);
+        checkScript();
+        if (writer.data.size()>byteLimit) fail("RangeError","SharedObject is too large.");
+        std::filesystem::create_directories(path.parent_path());
+        auto tmp=path;tmp+=".tmp";
+        std::ofstream out(tmp,std::ios::binary|std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(writer.data.data()),writer.data.size());
+        out.close();
+        if (out) {
+            std::filesystem::rename(tmp,path);
+            return as3rt_make_string("flushed");
+        }
+    } catch (StreamError&) { return as3rt_undefined(); }
+      catch (const std::exception&) {}
+    as3rt_raise_error("IOError","Cannot save local shared object.");
+    return as3rt_undefined();
+}
+static Atom clearLocal(Atom self,int,Atom*) {
+    std::error_code ec;
+    auto file=sharedPath(self);
+    if (!file.empty()) std::filesystem::remove(file,ec);
+    as3rt_set_prop(self,"data",as3rt_new_object("Object"));
+    return as3rt_undefined();
+}
+static Atom getLocal(Atom,int argc,Atom* argv) {
+    if (!argc) {
+        as3rt_raise_error("ArgumentError","Error #1063: SharedObject.getLocal requires a name.");
+        return as3rt_undefined();
+    }
+    auto key=as3rt_to_string(argv[0]);
+    if (argc>1 && as3rt_tag_of(argv[1])!=4 && as3rt_tag_of(argv[1])!=5)
+        key+='\0'+as3rt_to_string(argv[1]);
+    const auto id=sha256Hex(reinterpret_cast<const uint8_t*>(key.data()),key.size());
+    auto cls=systemClass("SharedObject");
+    auto cached=as3rt_get_own_prop(cls,"__so_"+id);
+    if (as3rt_tag_of(cached)==7) return cached;
+    auto obj=as3rt_new_object("SharedObject");
+    as3rt_copy_class_methods(obj,cls);
+    as3rt_set_prop(obj,"__localId",as3rt_make_string(id));
+    Atom contents=as3rt_new_object("Object");
+    std::ifstream in(sharedPath(obj),std::ios::binary|std::ios::ate);
+    if (in && in.tellg()>0 && in.tellg()<=std::streamoff(byteLimit)) {
+        std::vector<uint8_t> raw(static_cast<size_t>(in.tellg()));
+        if (in.seekg(0).read(reinterpret_cast<char*>(raw.data()),raw.size())) {
+            try { Reader stream(raw,0); contents=stream.value(true,0); }
+            catch (StreamError&) { return as3rt_undefined(); }
+        }
+    }
+    as3rt_set_prop(obj,"data",contents);
+    as3rt_set_prop(cls,"__so_"+id,obj);
+    return obj;
+}
 } // namespace
 
 void installObjectStreams(uint64_t g,uint64_t ba) {
     as3rt_class_add_method(ba,"readObject",as3rt_make_host_function("readObject",readObject));
     as3rt_class_add_method(ba,"writeObject",as3rt_make_host_function("writeObject",writeObject));
+    if (auto shared=systemClass("SharedObject")) {
+        as3rt_class_add_method(shared,"getLocal",as3rt_make_host_function("getLocal",getLocal));
+        as3rt_class_add_method(shared,"flush",as3rt_make_host_function("flush",flushLocal));
+        as3rt_class_add_method(shared,"clear",as3rt_make_host_function("clear",clearLocal));
+    }
     auto encoding=systemClass("ObjectEncoding");
     if (encoding) {
         as3rt_set_prop(encoding,"AMF0",as3rt_int(0));

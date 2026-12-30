@@ -289,6 +289,8 @@ void DisplayList::pointer(PointerAction kind,double x,double y,int delta,unsigne
     bool leave=kind==PointerAction::Leave;
     if (!leave) { pointerX_=x; pointerY_=y; }
     uint64_t target=leave ? 0 : pointerTarget(x,y);
+    if (target && kind==PointerAction::Up && std::getenv("BVN_HOST_PROFILE"))
+        fprintf(stderr,"[pointer] click %.0f %.0f %s registered=%d\n",x,y,as3rt_object_class_name(target).c_str(),int(hasEventListener(target,"click",true)));
     auto send=[&](uint64_t at,const char* name,uint64_t related=0,bool bubbles=true) {
         if (!at || !hasEventListener(at,name,bubbles)) return;
         double lx=0,ly=0;

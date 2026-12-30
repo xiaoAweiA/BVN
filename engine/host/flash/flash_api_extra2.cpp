@@ -202,6 +202,12 @@ static uint64_t matrixCtor(uint64_t self, int argc, uint64_t* argv) {
     }
     return as3rt_undefined();
 }
+static uint64_t textLineMetricsCtor(uint64_t self,int argc,uint64_t* argv) {
+    static constexpr const char* keys[]={"x","width","height","ascent","descent","leading"};
+    for (int i=0;i<6;++i)
+        as3rt_set_prop(self,keys[i],as3rt_double(i<argc ? exNum(argc,argv,i) : 0));
+    return as3rt_undefined();
+}
 static uint64_t textFormatCtor(uint64_t self, int argc, uint64_t* argv) {
     if (as3rt_tag_of(self) == 7) {
         static const char* keys[] = {"font", "size", "color", "bold", "italic", "underline",
@@ -363,6 +369,7 @@ void flashApiInstallExtras(uint64_t g) {
         if (as3rt_tag_of(ct) == 10) as3rt_class_set_ctor(ct, as3rt_make_host_function("ColorTransform", colorTransformCtor));
         bind("ColorTransform", "flash.geom", ct);
         uint64_t tf = ensure("TextFormat", "Object", textFormatCtor); bind("TextFormat", "flash.text", tf);
+        bind("TextLineMetrics","flash.text",ensure("TextLineMetrics","Object",textLineMetricsCtor));
         uint64_t tft = existing("TextFieldType");
         if (as3rt_tag_of(tft) != 10) tft = as3rt_define_class("TextFieldType", "Object", {});
         as3rt_set_prop(tft, "DYNAMIC", as3rt_make_string("dynamic"));
@@ -431,7 +438,13 @@ void flashApiInstallExtras(uint64_t g) {
         bind("SoundTransform", "flash.media", stx);
         const auto errorCtor=as3rt_make_host_function("ErrorCtor",errCtorX);
         for (auto name:{"Error","TypeError","ReferenceError","ArgumentError","RangeError","VerifyError",
-                       "SyntaxError","URIError","EvalError","DefinitionError","IOError","EOFError","MemoryError"})
+                       "SyntaxError","URIError","EvalError","DefinitionError","SecurityError"}) {
+            auto cls=existing(name);
+            as3rt_class_set_ctor(cls,errorCtor);
+            as3rt_set_prop(cls,"length",as3rt_int(1));
+        }
+        for (auto name:{"IOError","EOFError","MemoryError","IllegalOperationError","InvalidSWFError",
+                       "ScriptTimeoutError","StackOverflowError"})
             as3rt_class_set_ctor(existing(name),errorCtor);
         as3rt_class_add_method(existing("Error"),"toString",as3rt_make_host_function("toString",errStringX));
         as3rt_class_add_method(existing("Error"),"getStackTrace",as3rt_make_host_function("getStackTrace",errStackX));

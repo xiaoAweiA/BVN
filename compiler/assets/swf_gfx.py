@@ -126,6 +126,8 @@ class FillStyle:
     matrix: tuple = (1, 0, 0, 1, 0, 0)
     gradient: list = field(default_factory=list)  # [(ratio, rgba), ...]
     focal: float = 0.0
+    spread: int = 0          # 0 pad, 1 reflect, 2 repeat
+    interpolation: int = 0   # 1 linear RGB
 
 
 @dataclass
@@ -133,6 +135,11 @@ class LineStyle:
     width: float = 1.0
     color: int = 0           # RGBA
     fill: Optional[FillStyle] = None
+    start_cap: int = 0
+    end_cap: int = 0
+    join: int = 0
+    miter_limit: float = 3.
+    no_close: bool = False
 
 
 @dataclass
@@ -161,6 +168,8 @@ def _parse_fill_style(r: BR, alpha: bool, code: int) -> FillStyle:
         fs.matrix = r.matrix()
         spread = r.bits(2)
         interp = r.bits(2)
+        fs.spread = spread if spread in (1, 2) else 0
+        fs.interpolation = int(interp == 1)
         n = r.bits(4)
         grads = []
         for _ in range(n):
@@ -175,7 +184,7 @@ def _parse_fill_style(r: BR, alpha: bool, code: int) -> FillStyle:
             break
         r.align()
         if t == 0x13:
-            fs.focal = r.sb(16) / 256.0 if False else struct.unpack("<h", r.bytes(2))[0] / 256.0
+            fs.focal = struct.unpack("<h", r.bytes(2))[0] / 256.0
         fs.gradient = grads
     elif 0x40 <= t <= 0x43:
         fs.bitmap_id = r.u16()
@@ -241,11 +250,14 @@ def _parse_line_array(r: BR, code: int) -> list[LineStyle]:
             # Only DefineShape4 has LINESTYLE2. The miter limit precedes
             # the optional fill. DefineShape3 carries just width and RGBA.
             flags = r.u8()
-            r.u8()
-            join = (flags >> 4) & 3
+            end = r.u8()
+            ls.start_cap = flags >> 6
+            ls.end_cap = end & 3
+            ls.no_close = bool(end & 4)
+            ls.join = (flags >> 4) & 3
             has_fill = flags & 8
-            if join == 2:
-                r.u16()
+            if ls.join == 2:
+                ls.miter_limit = r.u16() / 256.
             if has_fill:
                 ls.fill = _parse_fill_style(r, True, code)
             else:

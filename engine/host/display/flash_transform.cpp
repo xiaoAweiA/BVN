@@ -11,6 +11,7 @@
 #include <vector>
 
 namespace bvn {
+extern "C" int32_t bvnrt_to_i32(uint64_t);
 extern "C" uint64_t bvnrt_op_istype(uint64_t,uint64_t);
 namespace {
 
@@ -554,7 +555,33 @@ void flashApiInstallTransform(uint64_t globalObj) {
     property(display,"width",DisplayList::hostGetWidth,DisplayList::hostSetWidth);
     property(display,"height",DisplayList::hostGetHeight,DisplayList::hostSetHeight);
     property(display,"transform",DisplayList::hostGetTransform,copyTransform);
-    method(as3rt_class_get("ColorTransform"),"concat",[](Atom self, int argc, Atom* argv) {
+    auto ct=as3rt_class_get("ColorTransform");
+    property(ct,"color",[](Atom self,int,Atom*) {
+        // AIR combines converted offsets as unsigned words, without clamping.
+        uint32_t rgb=0;
+        for (int i=0;i<3;++i)
+            rgb=(rgb<<8) | uint32_t(bvnrt_to_i32(as3rt_get_prop(self,offsets[i])));
+        return as3rt_pack(2,rgb);
+    },[](Atom self,int argc,Atom* argv) {
+        const uint32_t rgb=argc ? uint32_t(bvnrt_to_i32(argv[0])) : 0u;
+        for (int i=0;i<3;++i) {
+            set(self,multipliers[i],0);
+            set(self,offsets[i],(rgb>>(16-8*i))&255u);
+        }
+        return as3rt_undefined();
+    });
+    method(ct,"toString",[](Atom self,int,Atom*) {
+        std::string text="(";
+        for (int i=0;i<8;++i) {
+            const char* key=i<4 ? multipliers[i] : offsets[i-4];
+            if (i) text+=", ";
+            text+=key;
+            text+='=';
+            text+=as3rt_to_string(as3rt_get_prop(self,key));
+        }
+        return as3rt_make_string(text+")");
+    });
+    method(ct,"concat",[](Atom self, int argc, Atom* argv) {
         if (!argc || !object(argv[0])) return nullReference();
         auto result = colorOf(self).concat(colorOf(argv[0]));
         for (int i = 0; i < 4; ++i) {

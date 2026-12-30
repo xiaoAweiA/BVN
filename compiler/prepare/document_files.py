@@ -31,9 +31,32 @@ def _raise(error):
     raise error
 
 
+def launch_file(root: Path) -> Path:
+    """The desktop host mounts the AIR entry at launch.swf in its output only."""
+    default = root / "launch.swf"
+    if default.exists() or linked(default):
+        return default
+    descriptor = root / "META-INF/AIR/application.xml"
+    if not plain(descriptor) or not descriptor.is_file() or descriptor.stat().st_size > 256 * 1024:
+        return default
+    import xml.etree.ElementTree as ET
+    try:
+        text = descriptor.read_text("utf-8-sig")
+        if "<!DOCTYPE" in text:
+            return default
+        root_xml = ET.fromstring(text)
+        name = root_xml.findtext("./{*}initialWindow/{*}content", "").strip()
+    except (ET.ParseError, UnicodeError, OSError):
+        return default
+    if (name and Path(name).name == name and ":" not in name
+            and name.lower().endswith(".swf") and plain(root / name)):
+        return root / name
+    return default
+
+
 def sources(root: Path, progress=None, *, library=False):
     root = root.resolve(strict=True)
-    launch, assets = root / "launch.swf", root / "assets"
+    launch, assets = (root / "launch.swf" if library else launch_file(root)), root / "assets"
     if not library and (not launch.is_file() or not assets.is_dir() or linked(launch) or linked(assets)):
         raise ValueError("请选择包含 launch.swf 和 assets 的完整游戏文件夹。")
     result = {} if library else {"launch.swf": digest(launch)}
@@ -45,7 +68,7 @@ def sources(root: Path, progress=None, *, library=False):
         for name in sorted(names):
             path = parent / name
             ext = path.suffix.lower()
-            if (not library and path == launch) or (ext != ".swf" and (library or not assets_dir or ext not in TYPES)):
+            if (not library and path == root / "launch.swf") or (ext != ".swf" and (library or not assets_dir or ext not in TYPES)):
                 continue
             if linked(path) or not path.is_file():
                 continue

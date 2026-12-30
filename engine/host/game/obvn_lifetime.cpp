@@ -336,7 +336,7 @@ ObvnDisplayLifetime::Stats ObvnDisplayLifetime::traceAndCollect(
             trace.push(n->maskAtom);
             trace.push(n->hitArea);
             if (n->options)
-                for (const auto& item:*n->options) trace.push(item.second);
+                for (const auto& item:n->options->values) trace.push(item.second);
             trace.push(n->bitmapData);
             if (n->graphics || n->filters) {
                 edges.clear();

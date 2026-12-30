@@ -39,7 +39,7 @@ static bool trimAxis(int length,int before,int after,float& u0,float& u1,float& 
 }
 
 static bool isNativeStage(const D3DRenderer& target) {
-    return target.width() == 800 && target.height() == 600;
+    return target.width() == target.canvasWidth && target.height() == 600;
 }
 
 static double quarterPixel(double value) {
@@ -188,7 +188,7 @@ static bool emitBitmapTiles(const DisplayList* native, const GfxPack& pack,
 
 // Keep projected positions and homogeneous weights together. The GPU clips
 // a quad that crosses the camera plane, and interpolates UVs using these W's.
-static bool projectCommand(RenderCommand& rc,const PlaneProjection& m) {
+static bool projectCommand(RenderCommand& rc,const PlaneProjection& m,bool screenClip) {
     auto corner=[&](int i,float& sx,float& sy) {
         const double x=sx,y=sy;
         double w=m.depth(x,y);
@@ -202,7 +202,7 @@ static bool projectCommand(RenderCommand& rc,const PlaneProjection& m) {
     if (!corner(0,rc.x0,rc.y0) || !corner(1,rc.x1,rc.y1) ||
         !corner(2,rc.x2,rc.y2) || !corner(3,rc.x3,rc.y3) ||
         *std::max_element(rc.clipW.begin(),rc.clipW.end())<=0) return false;
-    if (rc.hasScrollRect || rc.masked) {
+    if (!screenClip && (rc.hasScrollRect || rc.masked)) {
         const double l=rc.srX,t=rc.srY,r=l+rc.srW,b=t+rc.srH;
         double x0=1e30,y0=1e30,x1=-1e30,y1=-1e30;
         for (double col:{l,r}) for (double row:{t,b}) {
@@ -345,10 +345,7 @@ void buildRenderCommands(const DisplayList& dl, const std::map<std::string, GfxP
         rc.blendMode = lf.blendMode;
         rc.colorMatrix = lf.colorMatrix;
         rc.masked = lf.masked;
-        if (lf.maskRaster) {
-            rc.maskRaster=lf.maskRaster;
-            rc.maskToWorld=lf.maskWorld;
-        } else if (lf.shapeMask || lf.maskSymbol) {
+        if (lf.maskSymbol || (lf.shapeMask && !lf.maskRaster)) {
             int movieId = lf.maskMovieId, symbol = lf.maskSymbol;
             Movement maskWorld = lf.maskWorld;
             if (!symbol) {
@@ -368,14 +365,21 @@ void buildRenderCommands(const DisplayList& dl, const std::map<std::string, GfxP
                 rc.maskRegion = shape->region;
                 rc.maskWidth = shape->w;
                 rc.maskHeight = shape->h;
-                rc.maskToWorld = maskWorld.mul(Movement{shape->bw, 0, 0, shape->bh, shape->bx, shape->by});
+                // A frozen CPU stencil carries the complete unit-square
+                // transform. Legacy symbol references carry only placement.
+                rc.maskToWorld = lf.maskRaster ? maskWorld :
+                    maskWorld.mul(Movement{shape->bw, 0, 0, shape->bh, shape->bx, shape->by});
             }
+        }
+        if (lf.maskRaster && rc.maskPath.empty()) {
+            rc.maskRaster=lf.maskRaster;
+            rc.maskToWorld=lf.maskWorld;
         }
         rc.hasScrollRect = lf.hasScrollRect;
         rc.srX = (float)lf.srX; rc.srY = (float)lf.srY; rc.srW = (float)lf.srW; rc.srH = (float)lf.srH;
         if (lf.projection) {
             rc.projection=lf.projection;
-            if (projectCommand(rc,*lf.projection)) out.push_back(std::move(rc));
+            if (projectCommand(rc,*lf.projection,lf.screenClip)) out.push_back(std::move(rc));
             continue;
         }
         if (stageTarget && !mode && !subtree && sh && !bitmapSymbol && !lf.image && !lf.raster &&
@@ -412,11 +416,25 @@ void drawRenderCommands(D3DRenderer& ren, const std::string& /*gfxDir*/, const s
     static const bool tracePages=std::getenv("BVN_ATLAS_USAGE")!=nullptr;
     visibility::Pass pass;
     visibility::AtlasCursor atlas;
-    if (coverage && !applyCamera && cmds.size()>1) pass.prepare(ren,cmds);
+    if (coverage && ren.canvasWidth==800.f && !applyCamera && cmds.size()>1) pass.prepare(ren,cmds);
     WindowLayer layer;
     auto transition=[&](const WindowLayer& next) {
         if (layer.owner==next.owner) return;
-        if (layer.owner) ren.endWindowLayer(layer.blend,layer.opacity);
+        if (layer.owner) {
+            // Clip the finished bitmap once. Its constituent draws may
+            // already have their own independent masks.
+            bool bound=false;
+            if (layer.stencil) {
+                const auto& area=layer.stencil->area;
+                float x,y;
+                toScreen(area.xmin,area.ymin,x,y);
+                const float zoom=applyCamera ? camZoom : 1.f;
+                bound=ren.setAlphaMask(ren.loadRaster(layer.stencil->pixels),
+                    area.width()*zoom,0,0,area.height()*zoom,x,y,true);
+            }
+            if (bound) ren.endMaskedWindowLayer(layer.blend,layer.opacity);
+            else ren.endWindowLayer(layer.blend,layer.opacity);
+        }
         if (next.owner) ren.beginWindowLayer();
         layer=next;
         curBlend=-1;
@@ -437,7 +455,7 @@ void drawRenderCommands(D3DRenderer& ren, const std::string& /*gfxDir*/, const s
         toScreen(rc.x2, rc.y2, p2x, p2y);
         toScreen(rc.x3, rc.y3, p3x, p3y);
         const bool crosses=rc.projection && *std::min_element(rc.clipW.begin(),rc.clipW.end())<=0;
-        if (!crosses && (std::max({p0x,p1x,p2x,p3x}) <= 0 || std::min({p0x,p1x,p2x,p3x}) >= 800 ||
+        if (!crosses && (std::max({p0x,p1x,p2x,p3x}) <= 0 || std::min({p0x,p1x,p2x,p3x}) >= ren.canvasWidth ||
             std::max({p0y,p1y,p2y,p3y}) <= 0 || std::min({p0y,p1y,p2y,p3y}) >= 600)) {
             ++ren.stats.culled;
             continue;
@@ -445,14 +463,14 @@ void drawRenderCommands(D3DRenderer& ren, const std::string& /*gfxDir*/, const s
         // Scissor is an intersection. Reject disjoint commands before a
         // mask lookup or an on-demand texture decode. Account for the
         // outward integer rounding of both scissor edges.
-        visibility::Box clip{0,0,800,600};
+        visibility::Box clip{0,0,ren.canvasWidth,600};
         if (coverage && !crosses && (rc.masked || rc.hasScrollRect)) {
             float sx,sy;
             toScreen(rc.srX,rc.srY,sx,sy);
             const float zoom=applyCamera ? camZoom : 1.f;
-            const float pad=2.f/std::max(.01f,std::min(ren.width()/800.f,ren.height()/600.f));
+            const float pad=2.f/std::max(.01f,std::min(ren.width()/ren.canvasWidth,ren.height()/600.f));
             clip={std::max(0.f,sx-pad),std::max(0.f,sy-pad),
-                  std::min(800.f,sx+rc.srW*zoom+pad),std::min(600.f,sy+rc.srH*zoom+pad)};
+                  std::min(ren.canvasWidth,sx+rc.srW*zoom+pad),std::min(600.f,sy+rc.srH*zoom+pad)};
             if (rc.srW<=0 || rc.srH<=0 || clip.right<=clip.left || clip.bottom<=clip.top ||
                 std::max({p0x,p1x,p2x,p3x})<clip.left || std::max({p0y,p1y,p2y,p3y})<clip.top ||
                 std::min({p0x,p1x,p2x,p3x})>clip.right || std::min({p0y,p1y,p2y,p3y})>clip.bottom) {
@@ -480,8 +498,8 @@ void drawRenderCommands(D3DRenderer& ren, const std::string& /*gfxDir*/, const s
             float sx, sy; toScreen(rc.srX, rc.srY, sx, sy);
             // letterbox 计算与 D3DRenderer 一致：800x600 → RT
             int rw = ren.width(), rh = ren.height();
-            float sc = std::min(rw / 800.0f, rh / 600.0f);
-            float offX = (rw - 800.0f * sc) * 0.5f, offY = (rh - 600.0f * sc) * 0.5f;
+            float sc = std::min(rw / ren.canvasWidth, rh / 600.0f);
+            float offX = (rw - ren.canvasWidth * sc) * 0.5f, offY = (rh - 600.0f * sc) * 0.5f;
             int dx = (int)(offX + sx * sc), dy = (int)(offY + sy * sc);
             float zoom = applyCamera ? camZoom : 1.0f;
             int dw = int(std::ceil(rc.srW * zoom * sc)), dh = int(std::ceil(rc.srH * zoom * sc));

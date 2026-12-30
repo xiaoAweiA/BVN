@@ -41,6 +41,18 @@ struct StencilScan {
         while (scan<bottom) rows[scan++].push_back(int(std::nearbyint(b.x)));
         return true;
     }
+    // Split at t=1/2 until the third difference is below one subpixel.
+    // Both quadratic halves share an endpoint, including at a cusp.
+    bool cubic(StencilPoint a,StencilPoint b,StencilPoint c,StencilPoint d,int depth=0) {
+        if (--budget<0 || depth>10) return false;
+        const double dx=d.x-3*c.x+3*b.x-a.x,dy=d.y-3*c.y+3*b.y-a.y;
+        if (std::max(std::abs(dx),std::abs(dy))<=2)
+            return segment(a,d,{(3*(b.x+c.x)-a.x-d.x)*.25,(3*(b.y+c.y)-a.y-d.y)*.25},true);
+        auto half=[](StencilPoint p,StencilPoint q){return StencilPoint{(p.x+q.x)*.5,(p.y+q.y)*.5};};
+        auto l=half(a,b),m=half(b,c),r=half(c,d);
+        auto u=half(l,m),v=half(m,r),mid=half(u,v);
+        return cubic(a,l,u,mid,depth+1) && cubic(mid,v,r,d,depth+1);
+    }
     bool segment(StencilPoint a,StencilPoint b,StencilPoint c,bool curve) {
         auto valid=[](StencilPoint p) {
             return std::abs(p.x)<65536 && std::abs(p.y)<65536;
@@ -63,12 +75,16 @@ static std::shared_ptr<const Raster> scanPath(const MaskSource& source,RtBounds&
     const Primitive* path=nullptr;
     for (const auto& p:shapes) {
         if (!p.paint.filled) continue;
-        if (path || p.kind!=Primitive::Path) return {};
+        if (path || (p.kind!=Primitive::Path && p.kind!=Primitive::Circle &&
+                     p.kind!=Primitive::Ellipse && p.kind!=Primitive::Rect)) return {};
         path=&p;
     }
-    if (!path) return {};
+    if (!path || path->nonzero) return {};
     if (stencil) {
-        if (!std::any_of(path->edges.begin(),path->edges.end(),
+        // When rasterizing a stretched stencil, evaluate straight edges
+        // at the same quarter-pixel row origins as the curved ones.
+        if (path->kind==Primitive::Path && source.local.a<=1 && source.local.d<=1 &&
+            !std::any_of(path->edges.begin(),path->edges.end(),
                          [](const Segment& e){return e.kind==Segment::Quad;})) return {};
     } else if (shapes.size()!=1 || path->paint.stroke || path->paint.bitmap ||
                !path->paint.gradient.empty() || path->paint.strokeFill) return {};
@@ -84,10 +100,29 @@ static std::shared_ptr<const Raster> scanPath(const MaskSource& source,RtBounds&
     StencilScan scan;
     scan.rows.resize(grid*h);
     StencilPoint pen{},start{};
-    for (auto& edge:path->edges) {
+    std::vector<Segment> boundary;
+    if (path->kind==Primitive::Rect) {
+        const auto b=path->bounds;
+        boundary={{Segment::Move,{b.xmin,b.ymin}},{Segment::Line,{b.xmax,b.ymin}},
+                  {Segment::Line,{b.xmax,b.ymax}},{Segment::Line,{b.xmin,b.ymax}}};
+    } else if (path->kind==Primitive::Circle || path->kind==Primitive::Ellipse) {
+        // Split each quadrant into two tangent-continuous quadratic arcs.
+        auto e=path->ellipse();
+        auto vertex=[&](float x,float y) {
+            return D2D1::Point2F(e.point.x+x*e.radiusX,e.point.y+y*e.radiusY);
+        };
+        constexpr float c=.7071067812f,t=.4142135624f;
+        boundary={{Segment::Move,vertex(1,0)},
+            {Segment::Quad,vertex(c,c),vertex(1,t)},{Segment::Quad,vertex(0,1),vertex(t,1)},
+            {Segment::Quad,vertex(-c,c),vertex(-t,1)},{Segment::Quad,vertex(-1,0),vertex(-1,t)},
+            {Segment::Quad,vertex(-c,-c),vertex(-1,-t)},{Segment::Quad,vertex(0,-1),vertex(-t,-1)},
+            {Segment::Quad,vertex(c,-c),vertex(t,-1)},{Segment::Quad,vertex(1,0),vertex(1,-t)}};
+    }
+    for (auto& edge:boundary.empty() ? path->edges : boundary) {
         auto end=point(edge.end);
-        if (edge.kind==Segment::Cubic) return {};
-        if (edge.kind==Segment::Move) {
+        if (edge.kind==Segment::Cubic) {
+            if (!scan.cubic(pen,point(edge.c1),point(edge.c2),end)) return {};
+        } else if (edge.kind==Segment::Move) {
             if (!scan.segment(pen,start,{},false)) return {};
             start=end;
         } else if (!scan.segment(pen,end,point(edge.c1),edge.kind==Segment::Quad)) return {};

@@ -30,6 +30,10 @@ def _load():
             lib.bvn_color_span.restype = i32
             lib.bvn_gradient_span.argtypes = [ct.POINTER(ct.c_double), ct.POINTER(u32), i32, i32] + span
             lib.bvn_gradient_span.restype = i32
+            if hasattr(lib, "bvn_gradient_span_ex"):
+                lib.bvn_gradient_span_ex.argtypes = [
+                    ct.POINTER(ct.c_double), ct.POINTER(u32), i32, i32, i32, i32, ct.c_double] + span
+                lib.bvn_gradient_span_ex.restype = i32
         return lib
     except (OSError, AttributeError):
         return None
@@ -81,13 +85,18 @@ def color_span(color):
     return _span(_native.bvn_color_span, color)
 
 
-def gradient_span(matrix, scale, origin, stops, radial):
+def gradient_span(matrix, scale, origin, stops, radial, spread=0, linear_rgb=False, focal=0.):
     if (not _native or not hasattr(_native, "bvn_gradient_span")
             or len(matrix) != 6 or not 1 <= len(stops) <= 15
             or any(not isinstance(r, int) or not 0 <= r <= 255 for r, _ in stops)):
         return None
     coords = (ct.c_double * 10)(*matrix, *scale, *origin)
     palette = (ct.c_uint32 * (2 * len(stops)))(*(v for stop in stops for v in stop))
+    if spread or linear_rgb or focal:
+        if not hasattr(_native, "bvn_gradient_span_ex"):
+            return None
+        return _span(_native.bvn_gradient_span_ex, coords, palette, len(stops), int(radial),
+                     spread, int(linear_rgb), focal)
     return _span(_native.bvn_gradient_span, coords, palette, len(stops), int(radial))
 
 

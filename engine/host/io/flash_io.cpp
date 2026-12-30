@@ -9,10 +9,17 @@ extern "C" int32_t bvnrt_to_int(Atom);
 auto get=as3rt_get_prop;
 auto set=as3rt_set_prop;
 auto str=as3rt_make_string;
-enum class Kind { Text, Error, Progress };
+enum class Kind { Text, Error, Progress, Menu, IME };
 template<Kind k>
 Atom eventCtor(Atom self,int argc,Atom* argv) {
     initEvent(self,argc,argv,false);
+    if constexpr (k==Kind::Menu) {
+        set(self,"mouseTarget",argc>3 ? argv[3] : as3rt_null());
+        set(self,"contextMenuOwner",argc>4 ? argv[4] : as3rt_null());
+        set(self,"isMouseTargetInaccessible",as3rt_boolv(false));
+        return as3rt_undefined();
+    }
+    if constexpr (k==Kind::IME) set(self,"imeClient",as3rt_null());
     if constexpr (k==Kind::Progress) {
         set(self,"bytesLoaded",as3rt_double(argc>3 ? as3rt_to_number(argv[3]) : 0.));
         set(self,"bytesTotal",as3rt_double(argc>4 ? as3rt_to_number(argv[4]) : 0.));
@@ -27,14 +34,20 @@ template<Kind k>
 Atom eventClone(Atom self,int,Atom*) {
     auto name=as3rt_object_class_name(self);
     std::vector<Atom> args{get(self,"type"),get(self,"bubbles"),get(self,"cancelable")};
-    if constexpr (k==Kind::Progress) {
+    if constexpr (k==Kind::Menu) {
+        // AIR resets isMouseTargetInaccessible in clone().
+        args.push_back(get(self,"mouseTarget"));
+        args.push_back(get(self,"contextMenuOwner"));
+    } else if constexpr (k==Kind::Progress) {
         args.push_back(get(self,"bytesLoaded"));
         args.push_back(get(self,"bytesTotal"));
     } else {
         args.push_back(get(self,"text"));
         if constexpr (k==Kind::Error) args.push_back(get(self,"errorID"));
     }
-    return as3rt_instance_new(as3rt_class_get(name),args);
+    auto copy=as3rt_instance_new(as3rt_class_get(name),args);
+    if constexpr (k==Kind::IME) set(copy,"imeClient",get(self,"imeClient"));
+    return copy;
 }
 template<Kind k>
 Atom install(Atom global,const char* name,const char* parent,const char* field,const char* type) {
@@ -60,6 +73,11 @@ void notify(DisplayList& dl,Atom target,const char* type,Atom object) {
 void installResourceEvents(Atom g) {
     auto te=install<Kind::Text>(g,"TextEvent","Event","LINK","link");
     set(te,"TEXT_INPUT",str("textInput"));
+    auto ime=install<Kind::IME>(g,"IMEEvent","TextEvent","IME_COMPOSITION","imeComposition");
+    set(ime,"IME_START_COMPOSITION",str("imeStartComposition"));
+    auto menu=install<Kind::Menu>(g,"ContextMenuEvent","Event","MENU_SELECT","menuSelect");
+    set(menu,"MENU_ITEM_SELECT",str("menuItemSelect"));
+    as3rt_class_field(menu,"isMouseTargetInaccessible",As3Field::Boolean);
     auto de=install<Kind::Text>(g,"DataEvent","TextEvent","DATA","data");
     set(de,"UPLOAD_COMPLETE_DATA",str("uploadCompleteData"));
     as3rt_class_add_getter(de,"data",as3rt_make_host_function("data",+[](Atom self,int,Atom*){
@@ -71,12 +89,18 @@ void installResourceEvents(Atom g) {
     }));
     install<Kind::Error>(g,"ErrorEvent","TextEvent","ERROR","error");
     auto io=install<Kind::Error>(g,"IOErrorEvent","ErrorEvent","IO_ERROR","ioError");
+    set(io,"STANDARD_ERROR_IO_ERROR",str("standardErrorIoError"));
+    set(io,"STANDARD_INPUT_IO_ERROR",str("standardInputIoError"));
+    set(io,"STANDARD_OUTPUT_IO_ERROR",str("standardOutputIoError"));
     set(io,"DISK_ERROR",str("diskError"));
     set(io,"NETWORK_ERROR",str("networkError"));
     set(io,"VERIFY_ERROR",str("verifyError"));
     install<Kind::Error>(g,"SecurityErrorEvent","ErrorEvent","SECURITY_ERROR","securityError");
     auto pe=install<Kind::Progress>(g,"ProgressEvent","Event","PROGRESS","progress");
     set(pe,"SOCKET_DATA",str("socketData"));
+    set(pe,"STANDARD_ERROR_DATA",str("standardErrorData"));
+    set(pe,"STANDARD_INPUT_PROGRESS",str("standardInputProgress"));
+    set(pe,"STANDARD_OUTPUT_DATA",str("standardOutputData"));
 }
 void dispatchProgress(DisplayList& dl,Atom target,size_t done,size_t total) {
     if (!dl.hasEventListener(target,"progress")) return;

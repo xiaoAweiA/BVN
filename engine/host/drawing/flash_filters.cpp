@@ -299,13 +299,34 @@ Atom cloneFilter(Atom obj,int,Atom*) {
     return readFilter(obj,f) ? writeFilter(f) : as3rt_null();
 }
 
-Atom generateFilterRect(Atom,int argc,Atom* args) {
+Atom generateFilterRect(Atom self,int argc,Atom* args) {
     if (argc<2) return as3rt_null();
     RtFilter f;
-    auto m=readFilter(args[1],f) ? filterMargins(f) : FilterMargins{};
+    bool valid=readFilter(args[1],f);
+    auto m=valid ? bitmapFilterMargins(f) : FilterMargins{};
     auto get=[&](const char* key){return number(as3rt_get_prop(args[0],key));};
+    double x=get("x"),y=get("y"),w=get("width"),h=get("height");
+    // AIR rounds both edges and intersects the source with the receiving
+    // bitmap before padding. Inner effects also clip the expanded result.
+    double right=std::round(x+w),bottom=std::round(y+h);
+    x=std::max(0.,std::round(x)); y=std::max(0.,std::round(y));
+    auto& surfaces=FlashApi::active->display().surfaces;
+    auto it=surfaces.find(self);
+    if (it==surfaces.end()) return as3rt_null();
+    const double width=it->second.width,height=it->second.height;
+    right=std::min(right,width); bottom=std::min(bottom,height);
+    bool empty=x>right || y>bottom;
+    // The bundled player represents a disjoint pixel rect with this
+    // origin. Zero-sized, intersecting requests still get the margins.
+    if (empty) x=y=right=bottom=134217727.;
+    if (!empty || !valid || !f.inner) {
+        x-=m.left; y-=m.top; right+=m.right; bottom+=m.bottom;
+    }
+    if (!empty && valid && f.inner) {
+        x=std::max(0.,x); y=std::max(0.,y);
+        right=std::min(right,width); bottom=std::min(bottom,height);
+    }
     return as3rt_instance_new(as3rt_domain_get_definition(0,"Rectangle"),{
-        as3rt_double(get("x")-m.left),as3rt_double(get("y")-m.top),
-        as3rt_double(get("width")+m.left+m.right),as3rt_double(get("height")+m.top+m.bottom)});
+        as3rt_double(x),as3rt_double(y),as3rt_double(right-x),as3rt_double(bottom-y)});
 }
 } // namespace bvn

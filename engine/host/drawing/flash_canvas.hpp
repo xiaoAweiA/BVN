@@ -11,6 +11,7 @@ using Microsoft::WRL::ComPtr;
 struct DrawingContext {
     ComPtr<ID2D1Factory> d2d;
     ComPtr<IDWriteFactory> write;
+    ComPtr<IDWriteTypography> deviceText;
     ComPtr<IWICImagingFactory> wic;
     bool ownsCOM = false;
     DrawingContext();
@@ -27,6 +28,7 @@ struct Canvas {
     unsigned width = 0, height = 0;
     enum class Use { General, Text };
     bool textScratch = false;
+    bool deviceInk = false;
     explicit Canvas(const RtBounds& bounds, bool oversample=true, Use use=Use::General);
     ComPtr<ID2D1SolidColorBrush> brush(uint32_t argb);
     std::shared_ptr<const Raster> finish();

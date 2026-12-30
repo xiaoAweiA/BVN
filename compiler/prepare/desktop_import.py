@@ -9,7 +9,7 @@ import re
 
 from compiler.prepare import document_cache, prepare_document as doc
 from compiler.prepare.air_runtime import validate_version, runtime_version
-from compiler.prepare.document_files import linked, plain
+from compiler.prepare.document_files import linked, plain, launch_file
 
 TARGET = re.compile(r"[^\\/:*?\"<>|]{1,32}-[0-9a-f]{12}\Z")
 
@@ -47,6 +47,8 @@ def _entry(folder):
         for name in ("launch.swf", "FighterTester.swf"):
             if (folder / name).is_file() and not linked(folder / name):
                 return folder, name
+    if (folder / "assets").is_dir() and launch_file(folder).is_file() and not linked(launch_file(folder)):
+        return folder, launch_file(folder).name
     if (folder / "document.json").is_file() and document_cache.metadata(folder):
         if (folder / "content/launch.swf").is_file() and plain(folder / "content"):
             return folder, "document.json"

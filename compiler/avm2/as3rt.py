@@ -304,6 +304,11 @@ class As3Runtime:
             if tag_of(obj) == T_OBJECT and tag_of(name_atom) == T_STRING:
                 set_prop(obj, self.str_value(name_atom).encode("utf8"), val)
         cb("bvnrt_set_property_dyn", None, [u64, u64, u64], set_prop_dyn)
+        cb("bvnrt_assign_property_dyn", None, [u64, u64, u64], set_prop_dyn)
+        cb("bvnrt_get_scoped", u64, [u64, u64, ctypes.c_char_p],
+           lambda obj, key, ns: get_prop_dyn(obj, key))
+        cb("bvnrt_set_scoped", None, [u64, u64, u64, ctypes.c_char_p, ctypes.c_int32],
+           lambda obj, key, value, ns, init: set_prop_dyn(obj, key, value))
         def get_prop(obj, name):
             if tag_of(obj) in (T_OBJECT, T_CLASS):
                 h = payload(obj)

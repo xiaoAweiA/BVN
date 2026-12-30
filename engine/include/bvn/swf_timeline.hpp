@@ -79,6 +79,7 @@ struct RtPlacement {
     int placedAt = 0; // start frame of this instance, even if the symbol is reused
     RtFilterList filters;
     bool image = false; // PlaceObject3 HasImage creates a script-visible Bitmap.
+    int opaqueRGB = -1; // -1 is a transparent background, zero is opaque black.
 };
 
 enum class RtOpKind { Place, Update, Replace };
@@ -102,6 +103,8 @@ struct RtFrameOp {
     bool hasBlend = false, hasClip = false, hasRatio = false;
     RtFilterList filters;
     bool image = false; // PlaceObject3 HasImage creates a script-visible Bitmap.
+    bool hasBackground = false;
+    int opaqueRGB = -1;
 };
 
 struct RtSoundData {
@@ -146,6 +149,14 @@ struct RtSceneTable {
     std::vector<Entry> scenes;
     std::vector<Entry> labels;
 };
+// Pixel coordinates, decoded from twips in a SWF RECT.
+struct RtBounds {
+    float xmin = 0, ymin = 0, xmax = 0, ymax = 0;
+    bool valid = false;
+    float width() const { return xmax - xmin; }
+    float height() const { return ymax - ymin; }
+};
+
 struct RtSpriteTimeline {
     int symbolId = 0;
     std::string cls;
@@ -156,6 +167,7 @@ struct RtSpriteTimeline {
     // are fewer or more ShowFrame records. Only seek by the latter.
     int declaredFrames = -1;
     int shownFrames = -1;
+    RtBounds scalingGrid;
     int frameCount() const { return (int)frames.size(); }
     int reportedFrames() const { return declaredFrames<0 ? frameCount() : declaredFrames; }
     // End can carry a final display-list delta without committing a frame.
@@ -164,19 +176,15 @@ struct RtSpriteTimeline {
     int visibleFrame(int n) const { return shownFrames>=0 && n>shownFrames ? shownFrames : n; }
 };
 
-// 本地坐标边界（SWF RECT，像素）：形状/精灵首帧 AABB，用于 DisplayObject.width/height/getBounds
-struct RtBounds {
-    float xmin = 0, ymin = 0, xmax = 0, ymax = 0;
-    bool valid = false;
-    float width() const { return xmax - xmin; }
-    float height() const { return ymax - ymin; }
-};
-
 // Font glyph indices are local to their SWF. Static text stores advances and
 // baselines explicitly, so it does not need the original font installed.
 struct RtGlyphEdge {
     enum Kind { Move, Line, Curve } kind;
     float x, y, cx = 0, cy = 0;
+};
+struct RtStencilInfo {
+    bool layered=false;       // StateNewStyles split the authored paints
+    bool singleOpaque=false;  // a cached texture has the same coverage
 };
 struct RtFont {
     std::string name;
@@ -244,6 +252,11 @@ struct RtSwfTimeline {
     // the exceptions so fill-only shapes share getBounds' ordinary entry.
     std::map<int, RtBounds> edgeBounds;
     std::map<int, RtBounds> shapeBounds;   // charId -> local bounds（DefineShape*）
+    // Decode SHAPEWITHSTYLE only on demand. A valid stroke-only shape
+    // returns an empty path, distinct from an unavailable mask.
+    std::map<int, std::vector<uint8_t>> stencilShapes;
+    bool stencilPath(int symbol, std::vector<RtGlyphEdge>& path, RtStencilInfo& info) const;
+    std::vector<RtGlyphEdge> stencilPath(int symbol) const;
     std::map<int, RtBitmapFill> bitmapFills; // sampler for uniform bitmap fills
     std::map<int, RtBounds> spriteBounds;  // charId -> 首帧 AABB（DefineSprite 递归合并）
     bool ok = false;
@@ -260,6 +273,9 @@ struct RtSwfTimeline {
 // 传入已解压的 SWF body（不含 8 字节头，同 compiler/assets/swf_model.py 的 walk 输入）。
 bool parseSwfTimeline(const std::vector<uint8_t>& body, RtSwfTimeline& out, std::string* err = nullptr,
                       RtBitmapIndex* deferredImages = nullptr);
+// Data-only SWF reader for the roster. Discards all executable tags,
+// class linkage, audio and embedded files, also inside DefineSprite.
+bool parsePreviewFrames(const std::vector<uint8_t>& body,RtSwfTimeline& out,RtBitmapIndex& images);
 RtBounds jpegImageBounds(const uint8_t* bytes, size_t size);
 
 } // namespace bvn

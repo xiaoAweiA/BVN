@@ -19,6 +19,10 @@ PROPERTY_WRITES = 1
 # Only verified AVM2 frame failures can be deferred until the first call.
 # Stack errors #1023/1024 retain their separate depth and bound evidence.
 FRAME_ERRORS = {
+    1011: "illegal opcode for ABC version",
+    1032: "constant pool index out of range",
+    1051: "illegal early binding",
+    1072: "zero dispatch id",
     1017: "scope stack overflow",
     1018: "scope stack underflow",
     1019: "getscopeobject out of bounds",

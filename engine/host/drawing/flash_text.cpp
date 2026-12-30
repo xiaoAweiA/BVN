@@ -1,4 +1,5 @@
 #include "flash_canvas.hpp"
+#include <dwrite_1.h>
 #include "io/load_profile.hpp"
 #include <algorithm>
 #include <cmath>
@@ -23,14 +24,14 @@ std::string utf8(const std::wstring& value) {
 }
 struct Format {
     std::wstring font = L"Microsoft YaHei";
-    float size = 12, left = 0, right = 0, leading = 0, indent = 0;
+    float size = 12, left = 0, right = 0, leading = 0, indent = 0, letterSpacing = 0;
     uint32_t argb = 0xff000000;
-    bool bold = false, italic = false, underline = false;
+    bool bold = false, italic = false, underline = false, kerning = false;
     std::string align = "left";
     bool operator==(const Format& o) const {
         return font==o.font && size==o.size && left==o.left && right==o.right &&
-               leading==o.leading && indent==o.indent && argb==o.argb && bold==o.bold &&
-               italic==o.italic && underline==o.underline && align==o.align;
+               leading==o.leading && letterSpacing==o.letterSpacing && indent==o.indent && argb==o.argb && bold==o.bold &&
+            italic==o.italic && underline==o.underline && kerning==o.kerning && align==o.align;
     }
 };
 struct Span { DWRITE_TEXT_RANGE range; Format style; };
@@ -51,8 +52,10 @@ void applyFormat(Format& f, uint64_t obj) {
     if (auto v = property("color"); present(v)) f.argb = 0xff000000 | (uint32_t(as3rt_to_number(v)) & 0xffffff);
     number("size", f.size); number("leftMargin", f.left); number("rightMargin", f.right);
     number("leading", f.leading); number("indent", f.indent);
+    number("letterSpacing", f.letterSpacing);
     f.size = std::clamp(f.size, 1.f, 1024.f);
     boolean("bold", f.bold); boolean("italic", f.italic); boolean("underline", f.underline);
+    boolean("kerning", f.kerning);
 }
 uint64_t makeFormat(const Format& f) {
     uint64_t obj = as3rt_new_object("TextFormat");
@@ -63,9 +66,11 @@ uint64_t makeFormat(const Format& f) {
     as3rt_set_prop(obj, "bold", as3rt_boolv(f.bold));
     as3rt_set_prop(obj, "italic", as3rt_boolv(f.italic));
     as3rt_set_prop(obj, "underline", as3rt_boolv(f.underline));
+    as3rt_set_prop(obj, "kerning", as3rt_boolv(f.kerning));
     as3rt_set_prop(obj, "leftMargin", as3rt_double(f.left));
     as3rt_set_prop(obj, "rightMargin", as3rt_double(f.right));
     as3rt_set_prop(obj, "leading", as3rt_double(f.leading));
+    as3rt_set_prop(obj, "letterSpacing", as3rt_double(f.letterSpacing));
     as3rt_set_prop(obj, "indent", as3rt_double(f.indent));
     return obj;
 }
@@ -102,6 +107,8 @@ struct TextFieldState {
     unsigned lines = 1;
     ComPtr<IDWriteTextLayout> layout;
     std::shared_ptr<const Raster> cache;
+    float deviceWidthScale=1;
+    bool deviceInk=false;
     void invalidate() { bounds.valid = false; layout.Reset(); cache.reset(); }
     template<class T> void update(T& field, T next, bool paintOnly=false) {
         if (field==next) return;
@@ -182,7 +189,8 @@ void TextFieldState::setHTML(DlNode& n, const std::string& text) {
 
 static const wchar_t* family(const Format& f) {
     if (f.font == L"_serif") return L"Times New Roman";
-    if (f.font == L"_typewriter") return L"Consolas";
+    if (f.font == L"_typewriter") return L"Courier New";
+    if (f.font == L"_sans") return L"Arial";
     if (f.font.empty() || f.font[0] == '_') return L"Microsoft YaHei";
     return f.font.c_str();
 }
@@ -201,7 +209,8 @@ void TextFieldState::measure() {
     fmt->SetWordWrapping(wrap && multiline ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
     std::wstring s = value;
     if (password) s.assign(s.size(), L'*');
-    if (!multiline) for (auto& c : s) if (c == '\r' || c == '\n') c = ' ';
+    // Each CR and LF advances one line in an AS3 device TextField.
+    for (auto& c:s) if (c=='\r' || c=='\n') c=multiline ? '\n' : ' ';
     float margin = 4 + style.left + style.right + style.indent;
     float available = std::max(1.f, box.width() - margin);
     // Flash measures device fonts in logical pixels, independent of the
@@ -210,7 +219,21 @@ void TextFieldState::measure() {
     if (FAILED(ctx.write->CreateGdiCompatibleTextLayout(s.data(), UINT32(s.size()), fmt.Get(),
             available, 1e6f, 1.f, nullptr, FALSE, &layout)) &&
         FAILED(ctx.write->CreateTextLayout(s.data(), UINT32(s.size()), fmt.Get(), available, 1e6f, &layout))) return;
-    layout->SetUnderline(style.underline, {0, UINT32(s.size())});
+    // Device fonts round advances in logical pixels. AS3 still reads
+    // the original fractional spacing back from the TextFormat.
+    ComPtr<IDWriteTextLayout1> spacing;
+    auto advance=[&](const Format& f, DWRITE_TEXT_RANGE range) {
+        if (!spacing && FAILED(layout.As(&spacing))) return;
+        const float width=std::nearbyint(f.letterSpacing);
+        spacing->SetCharacterSpacing(0,width<=-f.size ? 0 : width,0,range);
+    };
+    // The kerning flag round-trips even though the Windows AIR device
+    // font path uses the same integer advances for both settings.
+    if (ctx.deviceText) layout->SetTypography(ctx.deviceText.Get(),{0,UINT32(s.size())});
+    if (style.letterSpacing) advance(style,{0,UINT32(s.size())});
+    // Mixed HTML runs retain their individual DirectWrite decorations.
+    // Plain device text uses the measured descent below.
+    if (!spans.empty()) layout->SetUnderline(style.underline, {0, UINT32(s.size())});
     for (const auto& span : spans) {
         auto& f = span.style;
         layout->SetFontFamilyName(family(f), span.range);
@@ -218,9 +241,36 @@ void TextFieldState::measure() {
         layout->SetFontStyle(f.italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL, span.range);
         layout->SetFontWeight(f.bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL, span.range);
         layout->SetUnderline(f.underline, span.range);
+        if (style.letterSpacing || f.letterSpacing || spacing) advance(f,span.range);
     }
     DWRITE_TEXT_METRICS metrics{};
     layout->GetMetrics(&metrics);
+    // After an emergency break inside a word, a continuation that fills
+    // the field exactly needs a pixel of clearance before the next word.
+    // A whole word ending at that same boundary still fits.
+    // An indented first line releases the indent on continuation.
+    if (wrap && multiline && !style.indent && style.align=="left" && metrics.width==available &&
+        metrics.lineCount>1 && metrics.lineCount<=4096 && available>1) {
+        std::vector<DWRITE_LINE_METRICS> rows(metrics.lineCount);
+        UINT32 count=0;
+        if (SUCCEEDED(layout->GetLineMetrics(rows.data(),metrics.lineCount,&count))) {
+            UINT32 offset=0;
+            for (UINT32 i=0;i+1<count;++i) {
+                offset+=rows[i].length;
+                if (rows[i].trailingWhitespaceLength || rows[i].newlineLength || offset>=s.size()) continue;
+                auto next=s.find(L' ',offset);
+                if (next==std::wstring::npos || next>=offset+rows[i+1].length) continue;
+                DWRITE_HIT_TEST_METRICS hit{};
+                float right=0,y=0;
+                if (SUCCEEDED(layout->HitTestTextPosition(offset+rows[i+1].length-1,TRUE,&right,&y,&hit))
+                        && right==available) {
+                    layout->SetMaxWidth(available-1.f);
+                    layout->GetMetrics(&metrics);
+                    break;
+                }
+            }
+        }
+    }
     if (style.leading != 0 && metrics.lineCount) {
         std::vector<DWRITE_LINE_METRICS> rows(metrics.lineCount);
         UINT32 count = 0;
@@ -234,7 +284,25 @@ void TextFieldState::measure() {
         fprintf(stderr, "[text] id=%p text=%s box=%.1fx%.1f layout=%.1fx%.1f font=%s size=%.1f color=%08x align=%s\n",
             this, utf8(s).c_str(), box.width(), box.height(), metrics.width, metrics.height,
             utf8(style.font).c_str(), style.size, style.argb, style.align.c_str());
-    width = metrics.widthIncludingTrailingWhitespace; height = metrics.height; lines = metrics.lineCount;
+    width = style.align=="left" ? metrics.widthIncludingTrailingWhitespace : metrics.width;
+    height = metrics.height; lines = metrics.lineCount;
+    // AIR exposes a final empty line to scripts without adding to text
+    // height. A single row keeps its line box, while multiple rows only
+    // count leading between rows.
+    if (s.empty()) height=0;
+    else {
+        unsigned occupied=metrics.lineCount;
+        if (s.back()=='\n' && metrics.lineCount>1) {
+            DWRITE_HIT_TEST_METRICS end{};
+            float x=0,y=0;
+            if (SUCCEEDED(layout->HitTestTextPosition(UINT32(s.size()),FALSE,&x,&y,&end))) {
+                height=y;
+                --occupied;
+            }
+        }
+        if (occupied>1) height-=style.leading;
+        height=std::max(0.f,height);
+    }
     if (autoSize != "none") {
         if (!wrap) {
             float w = std::ceil(width + margin);
@@ -249,6 +317,40 @@ void TextFieldState::measure() {
         style.align == "center" ? DWRITE_TEXT_ALIGNMENT_CENTER :
         style.align == "justify" ? DWRITE_TEXT_ALIGNMENT_JUSTIFIED : DWRITE_TEXT_ALIGNMENT_LEADING);
 }
+
+// Only queried for line measurements or underlined text. Do not allocate
+// a row table for each ordinary label in the fighting HUD.
+static std::vector<DWRITE_LINE_METRICS> lineRows(const TextFieldState& f) {
+    if (!f.layout || !f.lines) return {};
+    std::vector<DWRITE_LINE_METRICS> rows(f.lines);
+    UINT32 count=0;
+    if (FAILED(f.layout->GetLineMetrics(rows.data(),f.lines,&count))) return {};
+    rows.resize(count);
+    return rows;
+}
+struct LineBox { float x=0,width=0; };
+static LineBox lineBox(const TextFieldState& f,UINT32 start,const DWRITE_LINE_METRICS& row) {
+    UINT32 length=row.length-(f.style.align=="left" ? row.newlineLength : row.trailingWhitespaceLength);
+    float a=0,b=0,y=0;
+    DWRITE_HIT_TEST_METRICS hit{};
+    f.layout->HitTestTextPosition(start,FALSE,&a,&y,&hit);
+    if (length) f.layout->HitTestTextPosition(start+length-1,TRUE,&b,&y,&hit);
+    else b=a;
+    return {std::min(a,b),std::abs(b-a)};
+}
+static void underlineDeviceText(Canvas& canvas,const TextFieldState& f,ID2D1Brush* ink,float x,float top) {
+    UINT32 start=0;
+    for (auto& row:lineRows(f)) {
+        auto box=lineBox(f,start,row);
+        // The Windows AIR player draws a single device pixel halfway
+        // down the descent, independent of the font's underscore glyph.
+        float y=top+row.baseline+std::floor((row.height-row.baseline-f.style.leading)*.5f);
+        if (box.width>0) canvas.target->FillRectangle({x+box.x,y,x+box.x+box.width,y+1},ink);
+        top+=row.height;
+        start+=row.length;
+    }
+}
+#include "device_text.inl"
 
 static void drawStatic(Canvas& canvas, const TextFieldState& field) {
     const auto& text = *field.fixed;
@@ -291,9 +393,32 @@ bool renderText(const DlNode& n, DlLeaf& leaf) {
     if (!f.fixed && f.value.empty() && !f.background && !f.border) return false;
     LoadProfile timing;
     auto b = textBounds(n);
+    // Border pixels include the right/bottom endpoints. Keep layout and
+    // textWidth on the original box so this cannot change line breaks.
+    if (!f.fixed && f.border) { ++b.xmax; ++b.ymax; }
+    const bool upright=leaf.world.d==1 && !leaf.world.b && !leaf.world.c && leaf.world.a>0;
+    const float horizontal=upright && !f.wrap && !f.fixed && !f.border && !f.background &&
+        !b.xmin && b.width()*leaf.world.a<=2048 ? leaf.world.a : 1.f;
+    if (f.deviceInk && f.deviceWidthScale!=horizontal) f.cache.reset();
+    if (!f.cache) {
+        auto area=b;
+        area.xmax*=horizontal;
+        f.cache=drawDevice(f,area,horizontal);
+        f.deviceInk=bool(f.cache);
+        f.deviceWidthScale=horizontal;
+    }
+    if (f.deviceInk && upright) {
+        b.xmax*=horizontal;
+        leaf.world.a=1;
+        leaf.world.tx=std::floor(leaf.world.tx+.5f);
+        leaf.world.ty=std::floor(leaf.world.ty+.5f);
+    }
     if (!f.cache) {
         double measure=timing.lap();
-        Canvas canvas(b, true, Canvas::Use::Text);
+        // Device font advances are GDI pixels. Only authored glyph outlines
+        // use the supersampled canvas.
+        Canvas canvas(b, f.fixed!=nullptr, Canvas::Use::Text);
+        canvas.deviceInk=!f.fixed && !f.background && (f.style.argb>>24)==255;
         double setup=timing.lap();
         if (!canvas.target) return false;
         if (f.fixed) drawStatic(canvas, f);
@@ -311,6 +436,8 @@ bool renderText(const DlNode& n, DlLeaf& leaf) {
                 float x = b.xmin + 2 + f.style.left + f.style.indent;
                 if (f.style.align == "right") x -= 1;
                 canvas.target->DrawTextLayout({x, b.ymin + 2}, f.layout.Get(), ink.Get());
+                if (f.style.underline && f.spans.empty())
+                    underlineDeviceText(canvas,f,ink.Get(),x,b.ymin+2);
                 for (auto& span : f.spans) f.layout->SetDrawingEffect(nullptr, span.range);
             }
         }
@@ -438,6 +565,50 @@ void initTextField(DlNode& n, const RtSwfTimeline* movie, const RtText* def) {
     as3rt_set_prop(n.atom, def && def->html ? "htmlText" : "text", as3rt_make_string(def ? def->initial : ""));
 }
 
+static uint64_t getLineMetrics(uint64_t self,int argc,uint64_t* args) {
+    auto n=fieldNode(self);
+    if (!n) return as3rt_null();
+    auto& f=*n->textField;
+    f.measure();
+    auto rows=lineRows(f);
+    double index=argc ? std::trunc(as3rt_to_number(args[0])) : 0;
+    if (!(index>=0 && index<rows.size())) {
+        as3rt_raise_error("RangeError","Error #2006: The supplied index is out of bounds.");
+        return as3rt_undefined();
+    }
+    UINT32 start=0;
+    for (size_t i=0;i<size_t(index);++i) start+=rows[i].length;
+    const auto& row=rows[size_t(index)];
+    auto box=lineBox(f,start,row);
+    // Device metrics include the display-list origin. Do not include the
+    // window presentation, side panels or the host's camera correction.
+    auto world=DisplayList::g_active->worldTransform(self);
+    double scale=std::hypot(world.a,world.b);
+    if (!(scale>0)) scale=1;
+    const bool upright=!f.fixed && world.a>0 && !world.b && !world.c && world.d==1;
+    double x=world.tx+f.bounds.xmin+deviceLineX(f,box,start,upright && !f.wrap ? world.a : 1.f);
+    // AIR stores inverse device scale as a single-precision twips
+    // multiplier. TextLineMetrics exposes the unrounded values.
+    const double twips=float(20./scale);
+    auto pixels=[&](double value){ return as3rt_double(value*twips/20.); };
+    return as3rt_instance_new(as3rt_class_get("TextLineMetrics"),{
+        pixels(std::round(x)),pixels(box.width),pixels(row.height),pixels(row.baseline),
+        pixels(row.height-row.baseline-f.style.leading),pixels(f.style.leading)});
+}
+static double measuredText(uint64_t self,bool width) {
+    auto n=fieldNode(self);
+    if (!n) return 0;
+    auto& f=*n->textField;
+    f.measure();
+    double value=width ? f.width : f.height;
+    if (f.fixed || f.wrap) return value;
+    const auto& world=DisplayList::g_active->worldTransform(self);
+    // Upright device fonts keep pixel advances under horizontal scaling.
+    // textWidth/textHeight round their inverse-scaled extents to a twip.
+    if (!world.b && !world.c && world.a>0 && world.a!=1 && world.d==1)
+        return std::round(value*20./world.a)/20.;
+    return value;
+}
 void installTextClasses(uint64_t global) {
     auto tf = as3rt_class_get("TextField");
     auto getter = [tf](const char* key, uint64_t (*cb)(uint64_t,int,uint64_t*)) {
@@ -467,20 +638,17 @@ void installTextClasses(uint64_t global) {
         return n ? makeFormat(n->textField->base) : as3rt_null();
     });
     getter("textWidth", +[](uint64_t self, int, uint64_t*) {
-        auto n = fieldNode(self);
-        if (n) n->textField->measure();
-        return as3rt_double(n ? n->textField->width : 0);
+        return as3rt_double(measuredText(self,true));
     });
     getter("textHeight", +[](uint64_t self, int, uint64_t*) {
-        auto n = fieldNode(self);
-        if (n) n->textField->measure();
-        return as3rt_double(n ? n->textField->height : 0);
+        return as3rt_double(measuredText(self,false));
     });
     getter("numLines", +[](uint64_t self, int, uint64_t*) {
         auto n = fieldNode(self);
         if (n) n->textField->measure();
         return as3rt_int(n ? int(n->textField->lines) : 0);
     });
+    as3rt_class_add_method(tf,"getLineMetrics",as3rt_make_host_function("getLineMetrics",getLineMetrics));
     as3rt_class_add_method(tf, "getTextFormat", as3rt_make_host_function("getTextFormat", +[](uint64_t self, int argc, uint64_t* a) {
         auto n = fieldNode(self);
         if (!n) return as3rt_null();

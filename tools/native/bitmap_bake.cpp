@@ -6,6 +6,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -134,12 +135,20 @@ extern "C" __declspec(dllexport) int bvn_color_span(uint32_t color, uint8_t* dst
     return 1;
 }
 
-extern "C" __declspec(dllexport) int bvn_gradient_span(const double* m,
-        const uint32_t* stops, int n, int radial, uint8_t* dst, size_t cap,
+extern "C" __declspec(dllexport) int bvn_gradient_span_ex(const double* m,
+        const uint32_t* stops, int n, int radial, int spread, int linearRGB,
+        double focal, uint8_t* dst, size_t cap,
         int stride, int l, int r, int y) {
     if (!validSpan(dst,cap,stride,l,r,y) || !m || !stops || n<1 || n>15 ||
-        m[6]<=0 || m[7]<=0) return 0;
+        m[6]<=0 || m[7]<=0 || !std::isfinite(focal) || spread<0 || spread>2) return 0;
     for (int k=0;k<10;++k) if (!std::isfinite(m[k])) return 0;
+    focal=std::clamp(focal,-.999,.999);
+    const auto disk=1.-focal*focal;
+    static const auto linear=[]() {
+        std::array<double,256> ramp{};
+        for (int i=0;i<256;++i) ramp[i]=std::pow(i/255.,2.2);
+        return ramp;
+    }();
     const double det=m[0]*m[3]-m[1]*m[2];
     auto out=dst+(size_t(y)*stride+l)*4;
     const double dy=(y+.5)/m[7]+m[9]-m[5];
@@ -150,9 +159,15 @@ extern "C" __declspec(dllexport) int bvn_gradient_span(const double* m,
             const double gx=(m[3]*dx-m[2]*dy)/det*20.;
             if (radial) {
                 const double gy=(-m[1]*dx+m[0]*dy)/det*20.;
-                t=std::pow(gx*gx+gy*gy,.5)/16384.;
+                if (focal) {
+                    const double u=gx/16384.-focal, v=gy/16384.;
+                    t=(std::sqrt(u*u+disk*v*v)+focal*u)/disk;
+                } else t=std::pow(gx*gx+gy*gy,.5)/16384.;
             } else t=(gx+16384.)/32768.;
         }
+        if (!std::isfinite(t)) t=0.;
+        if (spread==1) t=1.-std::abs((t-2.*std::floor(t*.5))-1.);
+        else if (spread==2) t-=std::floor(t);
         const double ratio=t*255.;
         int j=0;
         while (j<n && ratio>stops[j*2]) ++j;
@@ -164,11 +179,23 @@ extern "C" __declspec(dllexport) int bvn_gradient_span(const double* m,
             decodeColor(stops[j*2-1],rgba);
             decodeColor(stops[j*2+1],next);
             const double u=(ratio-stops[2*j-2])/(stops[2*j]-stops[2*j-2]);
-            for (int k=0;k<4;++k) rgba[k]=uint8_t(int(rgba[k]+(next[k]-rgba[k])*u));
+            for (int k=0;k<4;++k) {
+                if (linearRGB && k<3) {
+                    const double a=linear[rgba[k]], b=linear[next[k]];
+                    rgba[k]=uint8_t(std::pow(a+(b-a)*u,1./2.2)*255.+.5);
+                } else rgba[k]=uint8_t(int(rgba[k]+(next[k]-rgba[k])*u));
+            }
         }
         over(out,rgba);
     }
     return 1;
+}
+
+// Older importers retain their original entry point and argument layout.
+extern "C" __declspec(dllexport) int bvn_gradient_span(const double* m,
+        const uint32_t* stops, int n, int radial, uint8_t* dst, size_t cap,
+        int stride, int l, int r, int y) {
+    return bvn_gradient_span_ex(m,stops,n,radial,0,0,0.,dst,cap,stride,l,r,y);
 }
 
 // Expand the premultiplied RGB bytes used by DefineBitsLossless2 and

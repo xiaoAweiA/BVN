@@ -38,6 +38,8 @@ public:
     void endFrame(bool vsync = true);
     bool resize(int width, int height);
 
+    // AIR documents may append a separate tester panel to the game.
+    float canvasWidth = 800.f;
     int width() const { return offscreen_ ? offW_ : width_; }
     int height() const { return offscreen_ ? offH_ : height_; }
 
@@ -157,6 +159,7 @@ public:
     bool ensureWindowLayer() const;
     void beginWindowLayer();
     void endWindowLayer(int blend,float opacity);
+    void endMaskedWindowLayer(int blend,float opacity);
     void flushBatch();
     // Drop derived resources only after the corresponding CPU snapshots expire.
     size_t releaseExpiredRasters();
@@ -219,6 +222,7 @@ private:
     bool haveConstants_ = false;
     ComPtr<ID3D11BlendState> blend_;
     ComPtr<ID3D11BlendState> blendAdd_;
+    ComPtr<ID3D11BlendState> blendSubtract_;
     ComPtr<ID3D11BlendState> blendMul_;
     ComPtr<ID3D11BlendState> blendScr_;
     ComPtr<ID3D11BlendState> blendAlpha_;

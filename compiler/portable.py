@@ -44,7 +44,7 @@ def copy_game(source, destination):
 
 def desktop(folder, jobs, *, allow_library=False):
     from compiler.prepare import desktop_import as app, document_cache
-    from compiler.prepare.document_files import plain, seed_save
+    from compiler.prepare.document_files import plain, seed_save, launch_file
 
     def status(line):
         print(line, flush=True)
@@ -78,6 +78,9 @@ def desktop(folder, jobs, *, allow_library=False):
         status=status, library=library)
     compiled = len(report["movies"]) - reuse_count
     inputs = [sha for rel, sha in files.items() if rel.lower().endswith(".swf")]
+    if not library and launch_file(source) != source / "launch.swf":
+        # The host alias and the AIR filename point to the same input.
+        inputs.remove(files["launch.swf"])
     interior = len(report["movies"]) - len(set(inputs))
     duplicate = len(inputs) - len(set(inputs))
     summary = f"文件 {len(inputs)}    内嵌 {interior}"

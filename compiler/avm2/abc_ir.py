@@ -106,7 +106,12 @@ def decode_method(code: bytes) -> list[Instruction]:
         operands: list[int] = []
         branch_imm: int | None = None
         try:
-            if op == PUSHBYTE:
+            if op == 0x65:  # getscopeobject has a u8 operand, even for indices >= 128.
+                if p >= len(code):
+                    raise ValueError("getscopeobject past end")
+                operands.append(code[p])
+                p += 1
+            elif op == PUSHBYTE:
                 # pushbyte: 1 字节有符号立即数（不是 u30）
                 if p >= len(code):
                     raise ValueError("pushbyte past end")

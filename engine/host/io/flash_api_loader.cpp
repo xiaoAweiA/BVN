@@ -68,6 +68,12 @@ static std::string resolveGfxpackIdForSha(const std::string& sha) {
     if (auto id=modProfile().pack(sha); !id.empty()) return id;
     static const auto index=packindex::scan("data/gfxpack","data/cache/graphics.idx",packHeader);
     auto it = index.find(sha);
+    // Runtime movies publish their compact index after the initial scan.
+    if (it==index.end() && sha.size()==64) {
+        const auto key="doc_"+sha.substr(0,24);
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(graphicsPath(key),ec)) return key;
+    }
     return it == index.end() ? std::string{} : it->second;
 }
 
@@ -113,6 +119,8 @@ static void ensureArchiveModule(const std::string& sha, const SwfModuleInfo& inf
     if (result!=WAIT_OBJECT_0 || code)
         throw std::runtime_error("归档模块生成失败，详见 data/mod_cache/logs/"+id+".log");
 }
+
+#include "runtime_movie.inl"
 
 static bool loadRegistry() {
     if (g_registryLoaded) return true;
@@ -165,6 +173,7 @@ struct FlashApi::MovieSource {
     bool disk=false;
     // Only the main thread publishes a timeline to DisplayList.
     bool linked=false;
+    bool runtimeAttempted=false;
     double parseMs=0,timelineMs=0,graphicsMs=0;
 };
 
@@ -281,7 +290,7 @@ struct FlashApi::MovieCache {
     };
     // Only touched from the UI thread. Workers hold individual requests.
     std::map<std::string,std::shared_ptr<Request>> ahead;
-    std::shared_ptr<MovieSource> decode(const Buffer& input,bool background) {
+    std::shared_ptr<MovieSource> decode(const Buffer& input,bool background,bool byteLoad=false) {
         LoadProfile t;
         auto sha=digest(input.data(),input.size());
         double digestMs=t.lap();
@@ -330,6 +339,15 @@ struct FlashApi::MovieCache {
                         source->timeline.retainBitmap(body,cid,range);
                 source->graphicsMs=t.lap();
                 if (background) prepareScript(*source);
+                // Only real loadBytes requests may start the compiler.
+                // Keep UI/input alive and commit objects on the VM thread.
+                if (byteLoad && background && !source->manifest && !g_registry.count(sha) &&
+                    std::any_of(source->info.abcBlocks.begin(),source->info.abcBlocks.end(),
+                                [](const auto& block){return !block.second.empty();})) {
+                    source->runtimeAttempted=true;
+                    if (compileMemoryMovie(source->info,sha,source->manifest,source->image,id.empty()?&input:nullptr))
+                        source->scriptId=source->manifest->str("id");
+                }
                 source->scriptMs=t.lap();
             } catch (const std::exception& e) { source->error=e.what(); }
         });
@@ -377,9 +395,11 @@ FlashApi::LoadTask FlashApi::prepare(std::shared_ptr<const std::vector<uint8_t>>
             return request->task;
         }
     }
+    // Registry publication precedes any asynchronous read.
+    if (background) loadRegistry();
     auto decode=[snapshot=std::move(bytes),cache=movieSources_,background]() mutable {
         auto owner=std::move(snapshot);
-        return cache->decode(*owner,background);
+        return cache->decode(*owner,background,true);
     };
     if (background) {
         try {
@@ -405,6 +425,15 @@ void FlashApi::PendingLoad::useContext(uint64_t context) {
     implicitDomain=false;
 }
 
+// Pin a copy-on-write source for LoaderInfo.bytes. Resolving the property
+// on demand avoids expanding every movie a second time on the loading path.
+static void attachMovieSource(uint64_t info,const std::shared_ptr<std::vector<uint8_t>>& bytes) {
+    auto data=as3rt_new_object("ByteArray");
+    as3rt_copy_class_methods(data,as3rt_class_get("ByteArray"));
+    FlashApi::byteArrayCtorHost(data,0,nullptr);
+    if (flashApiShareFullBytes(data,bytes)) as3rt_set_prop(info,"__info_stream",data);
+}
+
 void FlashApi::enqueueLoad(PendingLoad load) {
     if (!load.ticket) load.ticket=beginResourceRequest(load.loaderAtom);
     // Keep a read-only snapshot even if AS3 clears, resizes, uncompresses
@@ -423,6 +452,9 @@ void FlashApi::enqueueLoad(PendingLoad load) {
         if (snapshot && load.bytesAtom &&
             !reportLoaderProgress(dl_,load.loaderAtom,load.ticket,load.length)) return;
         if (!snapshot) snapshot=std::make_shared<std::vector<uint8_t>>(std::move(load.inlineBytes));
+        auto info=as3rt_get_prop(load.loaderAtom,"contentLoaderInfo");
+        if (as3rt_tag_of(info)==7)
+            attachMovieSource(info,std::const_pointer_cast<std::vector<uint8_t>>(snapshot));
         load.prepared=prepare(std::move(snapshot),backgroundLoads);
     } else if (isLoaderImage(data.data(),data.size())) {
         // Share the immutable ByteArray snapshot through the pending
@@ -435,7 +467,16 @@ void FlashApi::enqueueLoad(PendingLoad load) {
 
 uint64_t FlashApi::loadSwfBytes(const std::vector<uint8_t>& bytes,int domainId,const std::string& embedField,
                                 std::string* err,const std::string& manifestPath) {
-    return linkMovie(prepare(std::make_shared<const std::vector<uint8_t>>(bytes),false),domainId,embedField,err,manifestPath);
+    auto task=prepare(std::make_shared<const std::vector<uint8_t>>(bytes),false);
+    // The stage and its application root share one LoaderInfo, even during
+    // the root constructor. Never replace that binding for child loaders.
+    uint64_t rootInfo=0;
+    if (stage_ && domainId==0 && embedField=="launch.swf" && !manifestPath.empty()) {
+        rootInfo=newLoaderInfo(0);
+        as3rt_set_prop(stage_,"__loaderInfo",rootInfo);
+        attachMovieSource(rootInfo,std::make_shared<std::vector<uint8_t>>(bytes));
+    }
+    return linkMovie(task,domainId,embedField,err,manifestPath,rootInfo);
 }
 
 uint64_t FlashApi::linkMovie(const LoadTask& task,int domainId,const std::string& embedField,
@@ -468,7 +509,10 @@ uint64_t FlashApi::linkMovie(const LoadTask& task,int domainId,const std::string
         if (timing.enabled()) printf("[prepare] %s cached=%d swf=%.2f tl=%.2f gfx=%.2f digest=%.2f script=%.2f\n",
             resolveGfxpackIdForSha(sha).c_str(),int(source->disk),source->parseMs,source->timelineMs,source->graphicsMs,source->digestMs,source->scriptMs);
     }
-    bool hasAbc = !info.abcBlocks.empty();
+    // An artwork-only companion can retain blank DoABC tags. Keep its
+    // original block numbers and symbols, but there is no ABC to link.
+    bool hasAbc = std::any_of(info.abcBlocks.begin(),info.abcBlocks.end(),
+                              [](const auto& block) { return !block.second.empty(); });
     bool inRegistry = hasAbc && (!manifestPath.empty() || (loadRegistry() && g_registry.count(sha)));
     if (!inRegistry && !hasAbc) {
         // 纯显示资源 SWF（如地图 Forest.swf：无 DoABC）：不需要 AOT sidecar，注册时间轴并返回根 MovieClip
@@ -484,7 +528,10 @@ uint64_t FlashApi::linkMovie(const LoadTask& task,int domainId,const std::string
                        " domain=" + std::to_string(domainId) + " module=resource_only");
         return content;
     }
-    if (!inRegistry) {
+    const bool dynamic=!inRegistry && manifestPath.empty() &&
+        (source->runtimeAttempted ? bool(source->manifest) :
+            compileMemoryMovie(info,sha,source->manifest,source->image));
+    if (!inRegistry && !dynamic) {
         std::string msg = "no AOT sidecar for SWF sha256=" + sha;
         noteLoadResult("request=" + std::to_string(requestId) + " field=" + embedField + " sha=" + sha +
                        " status=error (" + msg + ")");
@@ -492,7 +539,10 @@ uint64_t FlashApi::linkMovie(const LoadTask& task,int domainId,const std::string
         return as3rt_undefined();
     }
     LoaderRegistryEntry ent;
-    if (manifestPath.empty()) {
+    if (dynamic) {
+        source->scriptId=ent.id=source->manifest->str("id");
+        ent.gfxpackId=resolveGfxpackIdForSha(sha);
+    } else if (manifestPath.empty()) {
         ent = g_registry.at(sha);
     } else {
         std::filesystem::path path(manifestPath);

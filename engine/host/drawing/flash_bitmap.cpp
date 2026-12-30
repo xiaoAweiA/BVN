@@ -239,6 +239,10 @@ uint64_t bitmapAlias(uint64_t bitmap) {
 
 void FlashApi::installBitmapClasses() {
     auto bitmap = as3rt_class_get("Bitmap"), data = as3rt_class_get("BitmapData");
+    // Bitmap is a sealed DisplayObject. AIR fails an unknown lookup
+    // (including getChildByName) before the call, so an
+    // effect script's catch (ReferenceError) can handle a trail bitmap.
+    as3rt_set_class_attributes(bitmap,1,0x16);
     as3rt_class_set_ctor(bitmap, as3rt_make_host_function("Bitmap", bitmapCtor));
     as3rt_class_add_getter(bitmap, "width", as3rt_make_host_function("width", DisplayList::hostGetWidth));
     as3rt_class_add_getter(bitmap, "height", as3rt_make_host_function("height", DisplayList::hostGetHeight));

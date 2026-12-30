@@ -44,5 +44,5 @@ struct PlaneProjection {
 };
 // Include the origin node if supplied. An ordinary 2D path returns false.
 bool flashProjection(const DlNode& node,PlaneProjection& result,double z=0,
-                     const DlNode* origin=nullptr);
+                     const DlNode* origin=nullptr,bool renderPlane=false);
 } // namespace bvn

@@ -183,6 +183,8 @@ public:
     static uint64_t byteArrayReadUnsignedByte(uint64_t, int, uint64_t*);
     static uint64_t byteArrayReadUnsignedShort(uint64_t, int, uint64_t*);
     static uint64_t byteArrayReadUnsignedInt(uint64_t, int, uint64_t*);
+    static uint64_t byteArrayWriteMultiByte(uint64_t,int,uint64_t*);
+    static uint64_t byteArrayReadMultiByte(uint64_t,int,uint64_t*);
     static uint64_t byteArrayWriteUTFBytes(uint64_t, int, uint64_t*);
     static uint64_t byteArrayReadUTFBytes(uint64_t, int, uint64_t*);
     static uint64_t byteArrayGetLength(uint64_t, int, uint64_t*);

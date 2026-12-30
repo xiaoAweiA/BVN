@@ -33,6 +33,7 @@ from typing import Optional
 
 
 from compiler import ROOT
+from compiler.assets.stroke import paint_stroke
 from compiler.assets.bitmap_bake import color_span, decode_image, gradient_span, span_sampler
 from compiler.assets.swf_model import Reader, SwfDoc, decompress_swf, parse_swf
 from compiler.assets.swf_gfx import (parse_shape, parse_bitmap_tag_lenient, jpeg_alpha_pixels, indexed_bitmap,
@@ -168,19 +169,6 @@ def _fill_edges(buf: bytearray, w: int, h: int, edges: list, color: int = None,
                             buf[i + 3] = int(na * 255)
 
 
-def _line_draw(buf: bytearray, w: int, h: int, p0, p1, width: float, color: int) -> None:
-    """粗线段绘制（像素空间矩形近似，用于描边）。"""
-    x0, y0 = p0
-    x1, y1 = p1
-    dx, dy = x1 - x0, y1 - y0
-    ln = (dx * dx + dy * dy) ** 0.5
-    if ln < 1e-6:
-        return
-    nx, ny = -dy / ln * width * 0.5, dx / ln * width * 0.5
-    quad = [(x0 + nx, y0 + ny), (x1 + nx, y1 + ny), (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)]
-    _fill_scanline(buf, w, h, quad, color)
-
-
 def _texture_size(bw: float, bh: float) -> tuple[int, int]:
     """Preserve wide map strips while bounding both dimensions and GPU storage."""
     # Match the atlas page budget, including its one-pixel border on each side.
@@ -206,16 +194,22 @@ def rasterize_shape(sd: ShapeDef, bitmaps: dict, tex_base: str, out_dir: str,
     def to_px(x: float, y: float) -> tuple[float, float]:
         return ((x - bx) * scale[0], (y - by) * scale[1])
 
+    def brush(fs):
+        if fs.kind in (0x10, 0x12, 0x13) and fs.gradient:
+            return _grad_sampler(fs, sd, scale, to_px, pixel_offset=0.)
+        if 0x40 <= fs.kind <= 0x43 and fs.bitmap_id in bitmaps:
+            return _btm_sampler(fs, bitmaps[fs.bitmap_id], sd, scale, to_px)
+        return None
+
     fill_edges = {}
-    # 描边先画（在填充之下），填充再画
+    strokes = []
     for pts, fills, line in _flatten_edges(sd.paths):
         pp = [to_px(x, y) for x, y in pts]
         if line and line <= len(sd.lines):
-            ls = sd.lines[line - 1]
-            col = ls.fill.color if ls.fill is not None else ls.color
-            lw = max(1.0, ls.width * min(scale))
-            for i in range(len(pp) - 1):
-                _line_draw(buf, w, h, pp[i], pp[i + 1], lw, col)
+            if strokes and strokes[-1][0] == line and strokes[-1][1][-1] == pp[0]:
+                strokes[-1][1].extend(pp[1:])
+            else:
+                strokes.append((line, pp))
         # A style change can split one contour into several records. Closing
         # each one separately drops entire strips of tiled fighter effects.
         # The two fill indices describe opposite sides of the same edge.
@@ -227,13 +221,14 @@ def rasterize_shape(sd: ShapeDef, bitmaps: dict, tex_base: str, out_dir: str,
                 fill_edges.setdefault(right, []).extend(zip(pp, pp[1:]))
     for fi in sorted(fill_edges):
         fs = sd.fills[fi - 1]
-        sampler = None
-        if fs.kind in (0x10, 0x12, 0x13) and fs.gradient:
-            sampler = _grad_sampler(fs, sd, scale, to_px)
-        elif 0x40 <= fs.kind <= 0x43 and fs.bitmap_id in bitmaps:
-            sampler = _btm_sampler(fs, bitmaps[fs.bitmap_id], sd, scale, to_px)
+        sampler = brush(fs)
         if not fs.kind or sampler:
             _fill_edges(buf, w, h, fill_edges[fi], fs.color, sampler, sd.non_zero_winding)
+    for line, pp in strokes:
+        ls = sd.lines[line - 1]
+        col = ls.fill.color if ls.fill is not None else ls.color
+        lw = max(1.0, ls.width * min(scale))
+        paint_stroke(buf, w, h, pp, lw, ls, col, brush(ls.fill) if ls.fill else None)
     # 写 PNG（8-bit RGBA）
     name = f"tex_s{sd.shape_id}.png"
     path = os.path.join(out_dir, name)
@@ -241,17 +236,23 @@ def rasterize_shape(sd: ShapeDef, bitmaps: dict, tex_base: str, out_dir: str,
     return name, w, h
 
 
-def _grad_sampler(fs: FillStyle, sd: ShapeDef, scale, to_px):
+def _grad_sampler(fs: FillStyle, sd: ShapeDef, scale, to_px, *, pixel_offset=.5):
+    """Sample texel centres by default. SWF shape fills request integer coordinates."""
     grads = fs.gradient
     m = fs.matrix
+    focal = max(-.999, min(.999, fs.focal)) if fs.kind == 0x13 else 0.
+    disk = 1. - focal * focal
+    spread = fs.spread
+    linear_rgb = fs.interpolation == 1
     scale_x, scale_y = scale if isinstance(scale, tuple) else (scale, scale)
     det = m[0] * m[3] - m[1] * m[2]
     # 渐变空间：linear 沿 x 轴；radial 距原点半径
 
     def sample(x: int, y: int):
-        # px -> shape coords
-        sx = (x + .5) / scale_x + sd.bounds[0]
-        sy = (y + .5) / scale_y + sd.bounds[1]
+        # Flash evaluates the gradient at integer device coordinates.
+        # Bitmap textures retain their separate half-texel convention.
+        sx = (x + pixel_offset) / scale_x + sd.bounds[0]
+        sy = (y + pixel_offset) / scale_y + sd.bounds[1]
         if abs(det) < 1e-9:
             t = 0.0
         else:
@@ -262,8 +263,16 @@ def _grad_sampler(fs: FillStyle, sd: ShapeDef, scale, to_px):
             gy *= 20.0
             if fs.kind == 0x10:
                 t = (gx + 16384.0) / 32768.0
+            elif focal:
+                # Solve the ray from the focal point to the unit circle.
+                x0, y0 = gx / 16384. - focal, gy / 16384.
+                t = (math.sqrt(x0*x0 + disk*y0*y0) + focal*x0) / disk
             else:
                 t = (gx * gx + gy * gy) ** 0.5 / 16384.0
+        if spread == 1:
+            t = 1. - abs(t % 2. - 1.)
+        elif spread == 2:
+            t %= 1.
         # A nonzero first ratio gives a solid core, e.g. a radial effect
         # with stops at 154 and 255 only starts fading at radius 154/255.
         ratio = t * 255
@@ -272,16 +281,32 @@ def _grad_sampler(fs: FillStyle, sd: ShapeDef, scale, to_px):
             return prev_c
         for r, c in grads[1:]:
             if ratio <= r:
-                return _lerp_color(prev_c, c, (ratio - prev_r) / (r - prev_r))
+                return _lerp_color(prev_c, c, (ratio - prev_r) / (r - prev_r), linear_rgb)
             prev_r, prev_c = r, c
         return grads[-1][1]
-    sample.span = gradient_span(m, (scale_x, scale_y), sd.bounds[:2], grads, fs.kind != 0x10)
+    # The native sampler starts at the texel centre. Compensate in
+    # shape space to keep both backends on the same gradient lattice.
+    shift = pixel_offset - .5
+    origin = (sd.bounds[0] + shift / scale_x, sd.bounds[1] + shift / scale_y)
+    sample.span = gradient_span(m, (scale_x, scale_y), origin, grads, fs.kind != 0x10,
+                                spread, linear_rgb, focal)
     return sample
 
 
-def _lerp_color(a: int, b: int, t: float) -> int:
+_TO_LINEAR = tuple((v / 255.) ** 2.2 for v in range(256))
+
+
+def _lerp_color(a: int, b: int, t: float, linear_rgb=False) -> int:
     def ch(c, sh):
         return (c >> sh) & 0xFF
+    if linear_rgb:
+        # Flash interpolates alpha separately, even for linear-light RGB.
+        result = int(ch(a,24) + (ch(b,24) - ch(a,24)) * t) << 24
+        for shift in (16, 8, 0):
+            v = _TO_LINEAR[ch(a,shift)]
+            w = _TO_LINEAR[ch(b,shift)]
+            result |= int((v + (w - v) * t) ** (1 / 2.2) * 255. + .5) << shift
+        return result
     return ((int(ch(a, 24) + (ch(b, 24) - ch(a, 24)) * t) << 24) |
             (int(ch(a, 16) + (ch(b, 16) - ch(a, 16)) * t) << 16) |
             (int(ch(a, 8) + (ch(b, 8) - ch(a, 8)) * t) << 8) |
@@ -961,10 +986,11 @@ def _graphics_tags(body: bytes | memoryview):
 
 def build_gfx_pack(swf_path: str, out_dir: str, id_hint: Optional[str] = None,
                    verbose: bool = True, *, textures_only: bool = False,
-                   source_name: Optional[str] = None) -> dict:
+                   source_name: Optional[str] = None, raw: Optional[bytes] = None) -> dict:
     t0 = time.time()
-    with open(swf_path, "rb") as stream:
-        raw = stream.read()
+    if raw is None:
+        with open(swf_path, "rb") as stream:
+            raw = stream.read()
     sha = hashlib.sha256(raw).hexdigest()
     raw = _graphics_swf(raw)
     ver, body = decompress_swf(raw)

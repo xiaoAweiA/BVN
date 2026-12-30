@@ -170,12 +170,13 @@ bool D3DRenderer::initPipeline() {
     cbd2.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     device_->CreateBuffer(&cbd2, nullptr, &cbCt_);
 
-    auto mkBlend = [&](D3D11_BLEND srcRGB, D3D11_BLEND dstRGB, D3D11_BLEND srcA, D3D11_BLEND dstA) {
+    auto mkBlend = [&](D3D11_BLEND srcRGB, D3D11_BLEND dstRGB, D3D11_BLEND srcA, D3D11_BLEND dstA,
+                       D3D11_BLEND_OP rgbOp=D3D11_BLEND_OP_ADD) {
         D3D11_BLEND_DESC d = {};
         d.RenderTarget[0].BlendEnable = TRUE;
         d.RenderTarget[0].SrcBlend = srcRGB;
         d.RenderTarget[0].DestBlend = dstRGB;
-        d.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        d.RenderTarget[0].BlendOp = rgbOp;
         d.RenderTarget[0].SrcBlendAlpha = srcA;
         d.RenderTarget[0].DestBlendAlpha = dstA;
         d.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
@@ -186,6 +187,11 @@ bool D3DRenderer::initPipeline() {
     };
     blend_ = mkBlend(D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA);
     blendAdd_ = mkBlend(D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA);
+    // Flash subtracts the premultiplied source and saturates only the final
+    // value. Use the blend unit so overlapping sprites can stay in one batch.
+    blendSubtract_ = mkBlend(D3D11_BLEND_SRC_ALPHA,D3D11_BLEND_ONE,D3D11_BLEND_ONE,D3D11_BLEND_ONE,
+                             D3D11_BLEND_OP_REV_SUBTRACT);
+    if (!blendSubtract_) return false;
     blendMul_ = mkBlend(D3D11_BLEND_DEST_COLOR, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA);
     // Destination-in and destination-out use only the source alpha.
     blendAlpha_ = mkBlend(D3D11_BLEND_ZERO, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_ZERO, D3D11_BLEND_SRC_ALPHA);
@@ -391,20 +397,20 @@ size_t D3DRenderer::releaseExpiredRasters() {
     return before - rasterBytes_;
 }
 
-static void updateLetterbox(int w, int h, float& scale, float& offX, float& offY) {
-    float sx = w / 800.0f, sy = h / 600.0f;
+static void updateLetterbox(int w, int h, float canvasWidth, float& scale, float& offX, float& offY) {
+    float sx = w / canvasWidth, sy = h / 600.0f;
     scale = std::min(sx, sy);
-    offX = (w - 800.0f * scale) * 0.5f;
+    offX = (w - canvasWidth * scale) * 0.5f;
     offY = (h - 600.0f * scale) * 0.5f;
 }
 
 void D3DRenderer::applyViewport(float vw, float vh) {
     curVW_ = vw; curVH_ = vh;
-    updateLetterbox((int)vw, (int)vh, scale_, offX_, offY_);
+    updateLetterbox((int)vw, (int)vh, canvasWidth, scale_, offX_, offY_);
     // A pixel belongs to the logical stage if its centre lies in [lo, hi).
     // Compute the edges in double so odd margins keep the top-left fill rule.
-    double x = std::max(0., (vw - vh * 4. / 3.) * .5);
-    double y = std::max(0., (vh - vw * 3. / 4.) * .5);
+    double x = std::max(0., (vw - vh * double(canvasWidth) / 600.) * .5);
+    double y = std::max(0., (vh - vw * 600. / canvasWidth) * .5);
     auto edge = [](double p) { return LONG(std::ceil(p - .5)); };
     stageClip_ = {edge(x), edge(y), edge(vw-x), edge(vh-y)};
     D3D11_VIEWPORT vp = {0, 0, vw, vh, 0, 1};
@@ -524,6 +530,7 @@ ComPtr<ID3D11BlendState> D3DRenderer::getBlend(int mode) {
         case 1: return blendAdd_;
         case 2: return blendMul_;
         case 3: return blendScr_;
+        case bvn::Subtract: return blendSubtract_;
         case bvn::Alpha: return blendAlpha_;
         case bvn::Erase: return blendErase_;
         default: return blend_;
@@ -636,11 +643,14 @@ void D3DRenderer::beginWindowLayer() {
     insideLayer_=true;
 }
 void D3DRenderer::endWindowLayer(int blend,float opacity) {
+    clearAlphaMask();
+    endMaskedWindowLayer(blend,opacity);
+}
+void D3DRenderer::endMaskedWindowLayer(int blend,float opacity) {
     flushBatch();
     insideLayer_=false;
     auto parent=(offscreen_ ? offRtv_ : rtv_).Get();
     ctx_->OMSetRenderTargets(1,&parent,nullptr);
-    clearAlphaMask();
     setScissor(0,0,0,0,false);
     resetColorTransform();
     setSampling(Sampling::Point);
@@ -651,6 +661,7 @@ void D3DRenderer::endWindowLayer(int blend,float opacity) {
     const float r=(float(width())-offX_)/scale_,b=(float(height())-offY_)/scale_;
     drawQuadTex(layerView_.Get(),l,t,r,t,r,b,l,b,1,1,1,opacity);
     flushBatch();
+    clearAlphaMask();
     ID3D11ShaderResourceView* empty=nullptr;
     ctx_->PSSetShaderResources(0,1,&empty);
     boundSrv_=curSrv_=nullptr;
@@ -736,7 +747,7 @@ bool D3DRenderer::finishGpu() {
 
 D3DRenderer::ShaderPath D3DRenderer::selectShader() const {
     if (!specialize_) return General;
-    const bool fixed = blendMode_ < bvn::Multiply || blendMode_ > bvn::HardLight;
+    const bool fixed = blendMode_ == bvn::Subtract || blendMode_ < bvn::Multiply || blendMode_ > bvn::HardLight;
     if (maskSrv_) {
         if (!fixed || hasMatrix_ || maskW_[0] != 0 || maskW_[1] != 0 || maskW_[2] != 1)
             return General;
@@ -772,10 +783,11 @@ void D3DRenderer::flushBatch() {
         memcpy(ctd.maskUV, maskUV_, sizeof(maskUV_));
         if (path == General) memcpy(ctd.maskW, maskW_, sizeof(maskW_));
     }
-    if (path == General || path == Backdrop)
-        ctd.maskUV[7] = blendMode_ <= bvn::HardLight ? float(blendMode_) : 0;
+    if (path == General || path == Backdrop) {
+        ctd.maskUV[7] = blendMode_ != bvn::Subtract && blendMode_ <= bvn::HardLight ? float(blendMode_) : 0;
         if (insideLayer_ && (blendMode_==bvn::Lighten || blendMode_==bvn::Darken))
             ctd.maskUV[7]+=16; // transparent destination, see backdropColor
+    }
     ctd.pixelArt = path == General && sampling_ == Sampling::PixelArt;
     if (hasMatrix_) {
         ctd.hasMatrix = path == General;
@@ -817,7 +829,7 @@ void D3DRenderer::flushBatch() {
         ctx_->PSSetShaderResources(0, 1, &curSrv_);
         boundSrv_ = curSrv_;
     }
-    if (blendMode_ < bvn::Subtract || blendMode_ > bvn::HardLight) {
+    if (blendMode_ <= bvn::Subtract || blendMode_ > bvn::HardLight) {
         ctx_->DrawIndexedInstanced(6,UINT(instances_.size()),0,0,instanceCursor_);
     } else {
         // Adjacent quads can overlap, so each sees the previous draw.
@@ -942,7 +954,7 @@ void D3DRenderer::drawQuadTexUV(ID3D11ShaderResourceView* srv, float x0, float y
 }
 
 bool D3DRenderer::beginScaledStage(int maxWidth) {
-    const int targetHeight=maxWidth*3/4;
+    const int targetHeight=int(maxWidth*600./canvasWidth);
     if (maxWidth<=0 || offscreen_ || !rtv_ || width_<=maxWidth || height_<=targetHeight)
         return false;
     if ((offW_!=maxWidth || offH_!=targetHeight) && !createOffscreen(maxWidth,targetHeight))
@@ -959,7 +971,7 @@ void D3DRenderer::endScaledStage() {
     endOffscreen();
     beginTarget(rtv_.Get(),0,0,0);
     setSampling(Sampling::Linear);
-    drawQuadTex(stageView_.Get(),0,0,800,0,800,600,0,600,1,1,1,1);
+    drawQuadTex(stageView_.Get(),0,0,canvasWidth,0,canvasWidth,600,0,600,1,1,1,1);
     flushBatch();
     // Explicitly unbind before the next frame writes to this texture.
     ID3D11ShaderResourceView* empty=nullptr;

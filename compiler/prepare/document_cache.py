@@ -5,6 +5,7 @@ other user files live outside those paths.
 """
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 import os
@@ -16,10 +17,12 @@ from compiler.avm2.abc_parser import iter_swf_abc
 from compiler.import_mod import digest, store
 from compiler.mods import mod_bundle, mod_embedded, mod_graphics
 from compiler.prepare import prepare_document as doc
-from compiler.prepare.document_files import pack_images, plain, sources
+from compiler.prepare.document_files import pack_images, plain, sources, launch_file
 
 # Bump on a change to AOT semantics, the object ABI or texture decoding.
-GENERATION = "doc-aot1-gfx1-v2"
+GENERATION = "doc-aot1-gfx3-v9"
+# Same script ABI. Only verified object files can cross the texture format boundary.
+GRAPHICS_ONLY = ("doc-aot1-gfx1-v7", "doc-aot1-gfx2-v8")
 LEGACY = {"airRuntime", "document", "entry", "files", "movies", "schema", "scripts"}
 LEGACY_AOT = ("numericConversions", "referenceConversions", "memberNamespaces",
               "lexicalCalls", "integerProducts", "propertyWrites", "abcStringPool")
@@ -52,13 +55,13 @@ def paths(directory, sha, scripted):
     return files
 
 
-def fingerprint(directory, sha, count):
+def fingerprint(directory, sha, count, generation=GENERATION):
     # Derive names locally. No path supplied by a manifest is opened.
     files = paths(directory, sha, count is not None)
     if any(not plain(p) or not p.is_file() for p in files):
         raise ValueError("Missing local build product")
     values = [(p.name, digest(p)) for p in files]
-    return hashlib.sha256(doc.encode([GENERATION, sha, count, values])).hexdigest()
+    return hashlib.sha256(doc.encode([generation, sha, count, values])).hexdigest()
 
 
 def legacy_check(directory, sha, movie, count):
@@ -80,10 +83,18 @@ def legacy_check(directory, sha, movie, count):
     return (not mod_bundle.names(index) or mod_bundle.current(archive, index, verify=True))
 
 
+def _redraw(args):
+    sha, path, gfx = args
+    mod_graphics._build(path, gfx, sha, compact=True, document=True)
+    if not mod_graphics._cached(gfx, doc.movie_id(sha), sha):
+        raise ValueError(f"Incomplete textures: {path.name}")
+    return path.name
+
+
 def reusable(directory, meta, movies, progress=None):
     scripts, products = {}, {}
     legacy = set(meta) == LEGACY
-    if not legacy and meta.get("generation") != GENERATION:
+    if not legacy and meta.get("generation") not in (GENERATION, *GRAPHICS_ONLY):
         return scripts, products
     if not isinstance(meta.get("movies"), list) or not isinstance(meta.get("scripts"), dict):
         return scripts, products
@@ -95,7 +106,7 @@ def reusable(directory, meta, movies, progress=None):
             count = meta["scripts"].get(sha)
             if count is not None and (type(count) is not int or count < 0):
                 continue
-            key = fingerprint(directory, sha, count)
+            key = fingerprint(directory, sha, count, meta.get("generation", GENERATION))
             if legacy:
                 if not legacy_check(directory, sha, movies[sha], count):
                     continue
@@ -176,16 +187,20 @@ def refresh(source: Path, output: Path, files, runtime, jobs, *, graphics=None,
     output.parent.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".document-") as name:
         stage = Path(name)
+        entry = launch_file(source) if not library else None
+        def input_path(rel):
+            return entry if entry and rel == "launch.swf" else source / rel
+
         movies = {}
         for rel, sha in files.items():
             if rel.lower().endswith(".swf"):
-                movies.setdefault(sha, source / rel)
+                movies.setdefault(sha, input_path(rel))
         # A matching digest proves that a movie previously found to have no
         # embedded SWFs still needs no scan. Parents with children are always
         # read from the supplied bytes, including when repairing a damaged unit.
         children = stage / "children"
         previous = old.get("standalone", [])
-        if (old.get("generation") == GENERATION and isinstance(previous, list)
+        if (old.get("generation") in (GENERATION, *GRAPHICS_ONLY) and isinstance(previous, list)
                 and all(mod_embedded._valid_digest(key) for key in previous)
                 and old.get("standaloneHash") == hashlib.sha256(doc.encode(previous)).hexdigest()):
             known = {key: [] for key in previous if key in movies}
@@ -196,6 +211,7 @@ def refresh(source: Path, output: Path, files, runtime, jobs, *, graphics=None,
         if len(set(map(doc.movie_id, movies))) != len(movies):
             raise ValueError("Conflicting package IDs")
         scripts, products = reusable(donor, old, movies, status)
+        redraw = old.get("generation") in GRAPHICS_ONLY or set(old) == LEGACY
         reused = len(products)
         total = len(movies) - reused
         if status:
@@ -207,7 +223,7 @@ def refresh(source: Path, output: Path, files, runtime, jobs, *, graphics=None,
             expected.update(schema="bvn-library/1", document="", entry="")
         meta = dict(expected, generation=GENERATION, products=products,
                     standalone=standalone, standaloneHash=hashlib.sha256(doc.encode(standalone)).hexdigest())
-        if (not total and donor == output and (library or files["launch.swf"] in scripts)
+        if (not redraw and not total and donor == output and (library or files["launch.swf"] in scripts)
                 and _current(output, old, expected, doc.registry_for(scripts))):
             if not library and not (output / "data/gfxpack/portraits.bvi").exists():
                 pack_images(output, files)
@@ -224,14 +240,29 @@ def refresh(source: Path, output: Path, files, runtime, jobs, *, graphics=None,
             current = donor / "content" / rel
             share = (donor == output and not keep_content and old.get("files", {}).get(rel) == sha
                      and plain(current) and current.is_file() and digest(current) == sha)
-            _copy(current if share else source / rel, target, share)
-            if movies.get(sha) == source / rel:
+            _copy(current if share else input_path(rel), target, share)
+            if movies.get(sha) == input_path(rel):
                 movies[sha] = target
         if not library:
             pack_images(package, files)
         for sha in products:
             for path in paths(donor, sha, sha in scripts):
+                if redraw and path.parent.name == "gfxpack":
+                    continue
                 _copy(path, package / path.relative_to(donor), donor == output)
+        if redraw and products:
+            # All writes go to the staging package. Never open linked textures for writing.
+            jobs_gfx = [(sha, movies[sha], package / "data/gfxpack") for sha in products]
+            if status:
+                status(f"正在更新图形缓存    0 / {reused}    保留已校验脚本")
+            with ProcessPoolExecutor(max_workers=max(1, min(jobs, reused))) as pool:
+                for i, name in enumerate(pool.map(_redraw, jobs_gfx), 1):
+                    if status:
+                        status(f"正在更新图形缓存    {i} / {reused}    {name}")
+            for sha in products:
+                if fingerprint(donor, sha, scripts.get(sha), old.get("generation", GENERATION)) != products[sha]:
+                    raise ValueError("转换期间缓存有变动，请重新导入。")
+                products[sha] = fingerprint(package, sha, scripts.get(sha))
         tasks = [(sha, path, package, graphics) for sha, path in movies.items() if sha not in products]
         scripts.update(doc.run_tasks(tasks, jobs, progress))
         if status:

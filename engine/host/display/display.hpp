@@ -31,6 +31,8 @@ namespace bvn {
 
 struct TextFieldState;
 struct GraphicsState;
+struct ClipStencilCache;
+struct MaskOverlap;
 struct DisplayFilters;
 enum class PointerAction { Move, Down, Up, Wheel, Leave, Cancel };
 
@@ -100,6 +102,7 @@ struct DlNode {
     uint64_t bitmapData = 0;
     float bitmapWidth=0, bitmapHeight=0;
     bool isBitmap = false, bitmapSmooth = false;
+    bool contactPlaceholder = false;
     // Raw bitmap placements still contribute to rendering and child indexes.
     enum class Leaf : uint8_t { None, Shape, Bitmap, RawBitmap };
     Leaf leaf = Leaf::None;
@@ -113,7 +116,9 @@ struct DlNode {
     BasisSource basisSource = BasisSource::Matrix;
     // Allocated only after a 3D property is assigned. Keep the live basis
     // apart from Euler angles: setting x must preserve arbitrary matrix data.
+    struct PlaneCache;
     struct Spatial {
+        mutable std::shared_ptr<PlaneCache> cache;
         std::array<double,16> local{};
         double z=0,scaleZ=1,rotationX=0,rotationY=0;
     };
@@ -134,13 +139,22 @@ struct DlNode {
     bool buttonMode = false, useHandCursor = true;
     bool enabled = true, trackAsMenu = false;
     bool cacheRequested = false;
+    int opaqueRGB = -1;
     // A script may take over the appearance of a placed instance. Its own
     // playhead and its parent's depth/removal tags still advance normally.
     bool scriptedAppearance = false;
     int8_t tabEnabled = -1;
     // Keep optional interactive properties out of the common per-frame data.
-    using OptionalFields = std::unordered_map<std::string,uint64_t>;
+    struct OptionalFields {
+        std::unordered_map<std::string,uint64_t> values;
+        bool overridesGrid=false;
+        RtBounds grid;
+    };
     std::shared_ptr<OptionalFields> options;
+    RtBounds scalingGrid() const {
+        if (options && options->overridesGrid) return options->grid;
+        return timeline ? timeline->scalingGrid : RtBounds{};
+    }
     uint64_t hitArea = 0;
     double alpha = 1.0;
     double x = 0, y = 0, rot = 0, sx = 1, sy = 1;
@@ -149,6 +163,8 @@ struct DlNode {
     int placementRatio = 0; // PlaceObject ratio is part of the identity on rewind
     int timelineDepth = 0;
     int clipDepth = 0;
+    mutable std::shared_ptr<ClipStencilCache> clipStencil;
+    mutable std::shared_ptr<MaskOverlap> maskOverlap;
     bool addedToStage = false;
     bool pendingPlacement = false;
     bool waitingForScript = false;
@@ -186,6 +202,7 @@ struct DlNode {
     // 图形资源（叶子 charId；0 = 容器）
     int charId = 0;
     int stageOwnerDomain = 0;             // direct Stage attachment, including new Sprite()
+    uint64_t stageAttachment = 0;         // identifies this attachment, not the AS3 object
     int movieId = 0;                      // 所属已加载电影（多 SWF 资源字典隔离）
     std::string gfxpackId;                // 资源包 id（对应 data/gfxpack/gfxpack_<id>.json）
     // 文本字段
@@ -213,16 +230,25 @@ struct DlNode {
 
 // 当前帧要展开的叶子（用于 D3D11 渲染/测试）
 struct PlaneProjection;
+struct WindowStencil {
+    RtBounds area;
+    std::shared_ptr<const Raster> pixels;
+    // A single opaque unstroked contour can still use the movie's atlas.
+    bool atlasCompatible=false;
+    bool layered=false;
+};
 // Only carried from a final viewport traversal to the window renderer.
 // Never stored on a Flash display object or in BitmapData.draw snapshots.
 struct WindowLayer {
     uint64_t owner=0;
     int blend=0;
     float opacity=1;
+    std::shared_ptr<const WindowStencil> stencil;
 };
 
 struct DlLeaf {
     std::shared_ptr<const PlaneProjection> projection;
+    bool screenClip = false;
     enum class Sampling : uint8_t { Inherit, Point, Linear, VectorRect } sampling = Sampling::Inherit;
     std::shared_ptr<const RtColorMatrix> colorMatrix;
     std::shared_ptr<const Raster> raster;
@@ -300,6 +326,9 @@ public:
         // (in particular, supersampled TextFields) with a 1x raster.
         mutable std::shared_ptr<const Raster> readCache;
         bool transparent=true;
+        // AIR exposes threshold's stored alpha to getPixel32 on an opaque
+        // bitmap, while the composited image is fully opaque.
+        bool rawAlpha=false;
     };
     // Some Flash APIs (such as DisplacementMapFilter.mapBitmap) return
     // distinct BitmapData objects sharing the original writable surface.
@@ -432,7 +461,50 @@ public:
     void collectLeaves(std::vector<DlLeaf>& out) const;
     // Viewport is reserved for direct stage rendering. BitmapData.draw,
     // reusable command buffers and camera-space snapshots can see offstage.
-    enum class DrawOrigin { Stage, BitmapData, Viewport };
+    enum class DrawOrigin { Stage, BitmapData, Viewport, AlphaMask, LocalPlane };
+    // Optional projection used for one on-screen pass. Script transforms,
+    // scrollRect, BitmapData.draw and normal SWF playback remain independent.
+    struct Presentation {
+        uint64_t excluded=0,rootClip=0,cameraClip=0,backdrop=0,terrain=0;
+        float left=0,right=800,terrainWidth=0;
+        // Additional scroll in stage pixels for this window's fight layer.
+        // Keep the movie's viewport and committed AS3 transforms intact.
+        float closeUpScrollY=0;
+
+        // Per-window overrides never change AS3 visibility, local bounds
+        // or offscreen rendering. Reset the short lists on every tick.
+        struct Inset {
+            uint64_t atom=0;
+            float x=0,y=0,w=0,h=0;
+        };
+        std::array<Inset,2> insets{};
+        struct GroundShadow {float x,y,w,h,alpha;};
+        std::array<GroundShadow,12> shadows{};
+        unsigned shadowCount=0;
+        bool nativeContacts=false;
+        std::array<uint64_t,144> omit{}; // up to 128 legacy bitmap HUD fragments
+        std::array<uint64_t,12> screenFills{};
+        unsigned omitCount=0,fillCount=0;
+        void beginFrame() { omitCount=fillCount=shadowCount=0; insets={}; nativeContacts=false; }
+        void suppress(uint64_t id) { if (id && omitCount<omit.size()) omit[omitCount++]=id; }
+        void cover(uint64_t id) { if (id && fillCount<screenFills.size()) screenFills[fillCount++]=id; }
+        bool hidden(uint64_t id) const {
+            for (unsigned i=0;i<omitCount;++i) if (id==omit[i]) return true;
+            return false;
+        }
+        bool screenFill(uint64_t id) const {
+            for (unsigned i=0;i<fillCount;++i) if (id==screenFills[i]) return true;
+            return false;
+        }
+    };
+    void collectForWindow(std::vector<DlLeaf>& out,const Presentation& view,bool cull) const;
+    // Window input follows the presented controls. Movie geometry queries,
+    // including hitTestPoint and offscreen copies, still see the whole tree.
+    uint64_t windowTarget(double x,double y,const Presentation* view) const;
+    void windowPointer(PointerAction action,double x,double y,int delta,unsigned modifiers,
+                       const Presentation* view);
+    void discardHiddenPress(const Presentation& view);
+    Movement windowTransform(uint64_t atom,const Presentation& view) const;
     void collectLeavesRec(uint64_t atom, const Movement& parentWorld, double parentAlpha,
                           std::vector<DlLeaf>& out, int depthGuard, DrawOrigin origin = DrawOrigin::Stage,
                           bool parentMasked = false,
@@ -520,7 +592,7 @@ private:
                      double parentSrW, double parentSrH,
                      float pctMr, float pctMg, float pctMb, float pctMa,
                      float pctAr, float pctAg, float pctAb, float pctAa, int parentBlend,
-                     uint64_t parentMask) const;
+                     uint64_t parentMask,const Presentation* view) const;
     void applyTimelineFrame(DlNode& n, bool deferConstruction=false);
     // The visual depth exists during ENTER_FRAME, but the DisplayObject
     // becomes accessible to AS3 only when its placement is constructed.

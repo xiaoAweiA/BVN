@@ -20,6 +20,8 @@
 #include <map>
 
 namespace bvn {
+bool as3rt_sprite_without_playhead(uint64_t instance);
+
 
 void installPointerMethods(uint64_t methods);
 void installContainerQueries(uint64_t methods);
@@ -266,6 +268,7 @@ static void applyAppearance(DlNode& node, const RtPlacement& pl, const RtFrameOp
     // is a new instance, so it starts with the authored attributes again.
     if (node.scriptedAppearance) return;
     if (!delta || delta->hasCache) node.cacheRequested=pl.cacheAsBitmap;
+    if (!delta || delta->hasBackground) node.opaqueRGB=pl.opaqueRGB;
     if (!delta || delta->hasMatrix) copyMatrix(node, pl.matrix);
     if (!delta || delta->hasVisible) {
         node.visible = pl.visible;
@@ -496,6 +499,8 @@ static bool stableDisplayMiss(std::string_view key) {
            key!="buttonMode" && key!="useHandCursor" && key!="soundTransform" &&
            key!="enabled" && key!="trackAsMenu";
 }
+template<bool painted=false>
+static RtBounds displayBounds(const DisplayList&, const DlNode*, const Movement&,bool* nestedPlane=nullptr);
 static bool displayField(void* context,std::string_view key,uint64_t& value,bool write) {
     auto& n=*static_cast<DlNode*>(context);
     if (n.spatial || key=="z" || key=="scaleZ" || key=="rotationX" ||
@@ -722,6 +727,37 @@ static bool displayField(void* context,std::string_view key,uint64_t& value,bool
         } else value=as3rt_null();
         return true;
     }
+    if (key=="scale9Grid") {
+        if (write) {
+            RtBounds rect;
+            if (value!=as3rt_null() && value!=as3rt_undefined()) {
+                if (!as3rt_to_bool(bvnrt_op_istype(value,as3rt_domain_get_definition(0,"Rectangle")))) {
+                    as3rt_raise_error("TypeError","Error #1034: Expected a Rectangle.");
+                    return true;
+                }
+                auto get=[&](const char* name) {return float(as3rt_get_number_prop(value,name));};
+                const float x=get("x"),y=get("y");
+                rect={x,y,x+get("width"),y+get("height"),true};
+                auto* display=DisplayList::g_active;
+                const auto box=display ? displayBounds(*display,&n,Movement{}) : RtBounds{};
+                if (!(rect.width()>0 && rect.height()>0 && box.valid &&
+                      x>box.xmin && y>box.ymin && rect.xmax<box.xmax && rect.ymax<box.ymax)) {
+                    as3rt_raise_error("ArgumentError","Error #2004: Invalid scale9Grid.");
+                    return true;
+                }
+            }
+            if (!n.options) n.options=std::make_shared<DlNode::OptionalFields>();
+            n.scriptedAppearance=true;
+            n.options->overridesGrid=true;
+            n.options->grid=rect;
+        } else {
+            const auto r=n.scalingGrid();
+            value=r.valid ? as3rt_instance_new(as3rt_domain_get_definition(0,"Rectangle"),{
+                as3rt_double(std::trunc(r.xmin)),as3rt_double(std::trunc(r.ymin)),
+                as3rt_double(std::trunc(r.width())),as3rt_double(std::trunc(r.height()))}) : as3rt_null();
+        }
+        return true;
+    }
     // Special setters also retain the original reference in AS3 storage.
     if (key=="enabled" || key=="trackAsMenu") {
         if (n.kind!=2) return false;
@@ -735,13 +771,20 @@ static bool displayField(void* context,std::string_view key,uint64_t& value,bool
         else value=as3rt_boolv(n.tabEnabled<0 ? n.buttonMode : n.tabEnabled!=0);
         return true;
     }
+    if (key=="opaqueBackground") {
+        if (write) {
+            n.scriptedAppearance=true;
+            n.opaqueRGB=value==as3rt_null() || value==as3rt_undefined() ? -1 : (bvnrt_to_int(value)&0xffffff);
+        } else value=n.opaqueRGB<0 ? as3rt_null() : as3rt_int(n.opaqueRGB);
+        return true;
+    }
     // These properties are declared on native base classes. Avoid creating
     // enumerable dynamic fields or keeping their references outside the GC.
     if (key=="tabChildren" || key=="tabIndex" || key=="doubleClickEnabled" ||
         key=="needsSoftKeyboard" || key=="focusRect" || key=="contextMenu" ||
         key=="softKeyboardInputAreaOfInterest" || key=="accessibilityImplementation" ||
-        key=="accessibilityProperties" || key=="opaqueBackground" || key=="dropTarget" ||
-        key=="cacheAsBitmapMatrix" || key=="scale9Grid") {
+        key=="accessibilityProperties" || key=="dropTarget" ||
+        key=="cacheAsBitmapMatrix") {
         if (key=="dropTarget" || key=="cacheAsBitmapMatrix") {
             // The desktop software stage accepts a cache matrix but always
             // returns null. There is no drag target while not dragging.
@@ -752,7 +795,6 @@ static bool displayField(void* context,std::string_view key,uint64_t& value,bool
         }
         const bool flag=key=="tabChildren" || key=="doubleClickEnabled" || key=="needsSoftKeyboard";
         if (write) {
-            if (key=="scale9Grid" || key=="opaqueBackground") n.scriptedAppearance=true;
             if (flag) value=as3rt_boolv(as3rt_to_bool(value));
             if (key=="tabIndex") {
                 const int index=bvnrt_to_int(value);
@@ -762,18 +804,14 @@ static bool displayField(void* context,std::string_view key,uint64_t& value,bool
                 }
                 value=as3rt_int(index);
             }
-            if (key=="scale9Grid" && as3rt_tag_of(value)==7)
-                value=as3rt_call_method(value,"clone",{});
             if (!n.options) n.options=std::make_shared<DlNode::OptionalFields>();
-            (*n.options)[std::string(key)]=value;
+            n.options->values[std::string(key)]=value;
         } else {
             value=flag ? as3rt_boolv(key=="tabChildren") : key=="tabIndex" ? as3rt_int(-1) : as3rt_null();
             if (n.options) {
-                auto it=n.options->find(std::string(key));
-                if (it!=n.options->end()) value=it->second;
+                auto it=n.options->values.find(std::string(key));
+                if (it!=n.options->values.end()) value=it->second;
             }
-            if (key=="scale9Grid" && as3rt_tag_of(value)==7)
-                value=as3rt_call_method(value,"clone",{});
         }
         return true;
     }
@@ -1082,6 +1120,7 @@ bool DisplayList::addChildAt(uint64_t parentAtom, uint64_t childAtom, int index)
     ++treeVersion_;
     c->parentAtom = parentAtom;
     if (parentAtom==stage_) {
+        c->stageAttachment=treeVersion_;
         c->stageOwnerDomain=as3rt_domain_current();
         if (!c->stageOwnerDomain && c->movieId)
             if (auto* source=movie(c->movieId)) c->stageOwnerDomain=source->domainId;
@@ -1496,7 +1535,7 @@ void DisplayList::applyFirstFrame(uint64_t atom) {
     DlNode* n = node(atom);
     if (!n || !n->timeline) return;
     n->currentFrame = 1;
-    n->playing = true;
+    n->playing = n->timeline->frameCount()<2 || !as3rt_sprite_without_playhead(atom);
     n->explicitPlay = false;
     updateClock(*n);
     applyTimelineFrame(*n);
@@ -1646,6 +1685,10 @@ uint64_t DisplayList::makeChildForChar(DlNode& parent, const RtPlacement& placem
     cn.charId = charId;
     cn.movieId = parent.movieId;
     cn.timeline = nestedTl;
+    // A sprite exported with component skins can have additional design
+    // frames in the SWF. Only MovieClip instances play those frames.
+    if (nestedTl && symCls && nestedTl->frameCount()>1 && as3rt_sprite_without_playhead(child))
+        cn.playing=false;
     // A constructor's initial display tree shares its first-frame hold.
     // A later seek creates a separate subtree. AIR advances that subtree
     // on the next tick even if its new parent still holds the seek frame.
@@ -1675,11 +1718,6 @@ uint64_t DisplayList::makeChildForChar(DlNode& parent, const RtPlacement& placem
     if (text) initTextField(cn, movie(parent.movieId)->timeline, text);
     if (morph) initMorph(cn,std::move(morph));
     // 时间轴实例构造器（addFrameScript 收集帧脚本 + 初始化实例槽）
-    if (!deferConstruction && symCls && as3rt_tag_of(symCls) == 10) {
-        as3rt_call_ctor(child, symCls, 0, nullptr);
-        if (as3rt_exception_pending()) reportException("timelineCtor", as3rt_exception_take());
-    }
-    // 嵌套 sprite 的 timeline 首帧子对象
     if (nestedTl && !nestedTl->frames.empty()) {
         DlNode* cnPtr = node(child);
         if (cnPtr) {
@@ -1690,6 +1728,12 @@ uint64_t DisplayList::makeChildForChar(DlNode& parent, const RtPlacement& placem
         }
     }
     // 父对象按名字可访问该子对象（this.bar / this.txt，AS3 时间轴实例名）
+    // Bind first-frame controls before the constructor configures them.
+    // Frame scripts still wait for the parent's normal script phase.
+    if (!deferConstruction && symCls && as3rt_tag_of(symCls) == 10) {
+        as3rt_call_ctor(child, symCls, 0, nullptr);
+        if (as3rt_exception_pending()) reportException("timelineCtor", as3rt_exception_take());
+    }
     bool bindName=!name.empty() && cn.leaf!=DlNode::Leaf::RawBitmap;
     if (deferConstruction) placements_.push_back({&parent,&cn,symCls,bindName});
     else if (bindName) as3rt_set_prop(parent.atom, name, child);
@@ -1761,6 +1805,7 @@ struct DetachedReplay {
                 delta.ct.has|=op.ct.has;
                 delta.hasVisible|=op.hasVisible;
                 delta.hasCache|=op.hasCache;
+                delta.hasBackground|=op.hasBackground;
                 delta.hasBlend|=op.hasBlend || op.blendMode!=0;
                 if (op.filters) delta.filters=op.filters;
             }
@@ -1894,6 +1939,7 @@ void DisplayList::applyTimelineFrame(DlNode& n, bool deferConstruction) {
                 // On rewind AIR restores the authored cache flag even if
                 // no later Move tag explicitly carried HasCacheAsBitmap.
                 changed.hasCache=rewind;
+                changed.hasBackground=rewind;
                 for (int f=std::min(frame,n.displayedFrame); f<std::max(frame,n.displayedFrame); ++f) {
                     for (const auto& op:n.timeline->frames[f].ops) {
                         if (op.depth!=depth) continue;
@@ -1901,6 +1947,7 @@ void DisplayList::applyTimelineFrame(DlNode& n, bool deferConstruction) {
                         changed.ct.has|=op.ct.has;
                         changed.hasVisible|=op.hasVisible;
                         changed.hasCache|=op.hasCache;
+                        changed.hasBackground|=op.hasBackground;
                         changed.hasBlend|=op.hasBlend || op.blendMode!=0;
                         if (op.filters) changed.filters=op.filters;
                     }
@@ -2405,17 +2452,22 @@ static RtBounds ownBounds(const DisplayList& dl, const DlNode& n,bool includeStr
 }
 
 // Measure live shapes, including hidden collision boxes, instead of a cached first frame.
-static RtBounds displayBounds(const DisplayList& dl, const DlNode* n, const Movement& m) {
+// Only a painted alpha mask includes the filters' pixel margins. AS3
+// getBounds, hit tests and uncached vector clips keep the logical bounds.
+template<bool painted>
+static RtBounds displayBounds(const DisplayList& dl, const DlNode* n, const Movement& m,bool* nestedPlane) {
     if (!n) return {};
     auto result=transformedBounds(ownBounds(dl,*n),m);
     for (auto atom : n->children) {
         const auto* child = dl.node(atom);
         if (!child) continue;
-        auto b = displayBounds(dl, child, m.mul(localMatrix(*child)));
+        if (nestedPlane && child->spatial) *nestedPlane=true;
+        auto b = displayBounds<painted>(dl, child, m.mul(localMatrix(*child)),nestedPlane);
         if (!b.valid) continue;
         extendBounds(result, b.xmin, b.ymin);
         extendBounds(result, b.xmax, b.ymax);
     }
+    if constexpr (painted) includeFilterMargins(*n,result);
     return result;
 }
 
@@ -2469,6 +2521,7 @@ struct DisplayList::BitmapPath {
     const Movement& parent;
     const DlNode* local;
     ScrollShift scroll;
+    bool localPlane=false;
 
     bool inSnapshot() const {
         auto* origin=this;
@@ -2556,12 +2609,14 @@ struct DisplayList::BitmapPath {
 };
 
 // AIR unites geometry in a vector mask subtree, even on invisible layers.
-// Leave mixed SWF/BitmapData sources on the symbol mask path.
+// A single mask may combine timeline contours and script Graphics.
 static bool maskSources(const DisplayList& dl,const DlNode& root,const Movement& local,
                         std::vector<MaskSource>& sources,unsigned depth=0) {
-    if (depth>64 || root.bitmapData || root.textField ||
-        (!root.drawn() && root.charId && !root.timeline && root.children.empty())) return false;
-    if (root.drawn()) sources.push_back({&root,local});
+    if (depth>64 || root.textField) return false;
+    if (root.drawn() || root.isBitmap || root.bitmapData ||
+        (root.charId && !root.timeline && root.children.empty())) {
+        sources.push_back({&root,local});
+    }
     for (auto atom:root.children) {
         auto* child=dl.node(atom);
         if (child && !maskSources(dl,*child,local.mul(localMatrix(*child,false)),sources,depth+1))
@@ -2570,9 +2625,77 @@ static bool maskSources(const DisplayList& dl,const DlNode& root,const Movement&
     return true;
 }
 
+// Resolve simple masks in symbol space so a moving fighter doesn't
+// regenerate a texture on every frame. A handled mask with invalid bounds
+// clips everything. Return false only to request the legacy symbol path.
+static bool localStencil(const DisplayList& dl,const DlNode& owner,std::vector<MaskSource>& parts,
+                         Movement& matrix,RtBounds& box,std::shared_ptr<const Raster>& pixels,
+                         const DlNode*& atlas,bool snapshot,bool* skipDepth=nullptr) {
+    if (parts.empty()) return false;
+    auto basis=matrix;
+    if (parts.size()==1) {
+        basis=matrix.mul(parts[0].local);
+        parts[0].local={};
+    }
+    const bool aligned=!basis.b && !basis.c;
+    if (aligned && parts.size()==1 && (parts[0].node->isBitmap || parts[0].node->bitmapData)) {
+        box=ownBounds(dl,*parts[0].node);
+    } else if (std::all_of(parts.begin(),parts.end(),[](const auto& p){return p.node->drawn();})) {
+        // An authored morph can start only a few pixels tall. Sampling
+        // its local raster after a large stretch produces repeated rows.
+        // Keep translation and reflection outside the cached coverage.
+        if (aligned && parts.size()==1) {
+            const float sx=std::abs(basis.a),sy=std::abs(basis.d);
+            if ((sx!=1 || sy!=1) && (snapshot || sx>=2 || sy>=2) && graphicsPathMask(*parts[0].node)) {
+                auto area=ownBounds(dl,*parts[0].node);
+                const float w=sx*area.width(),h=sy*area.height();
+                if (area.valid && w>=1 && h>=1 && w<=2048 && h<=2048) {
+                    parts[0].local=Movement::scale(sx,sy);
+                    basis.a=std::copysign(1.f,basis.a);
+                    basis.d=std::copysign(1.f,basis.d);
+                }
+            }
+        }
+        if (parts.size()==1 && !aligned) {
+            auto offset=Movement{};
+            offset.tx=std::floor(basis.tx);
+            offset.ty=std::floor(basis.ty);
+            parts[0].local=basis;
+            parts[0].local.tx-=offset.tx;
+            parts[0].local.ty-=offset.ty;
+            basis=offset;
+        }
+        if (!graphicsMask(parts.data(),parts.size(),aligned,box,pixels)) box={};
+    } else {
+        bool single=parts.size()==1;
+        auto area=single ? ownBounds(dl,*parts[0].node) : displayBounds(dl,&owner,Movement{});
+        auto stencil=timelineStencil(dl,owner,parts,area,single && aligned,snapshot ? &basis : nullptr);
+        if (!stencil) return false;
+        // A direct clipDepth on a multi-layer DefineShape leaves its
+        // range open in AIR. Wrapping the shape or assigning .mask in
+        // AS3 uses its contour. Never remove the display object itself.
+        if (skipDepth && stencil->layered && parts[0].node==&owner) *skipDepth=true;
+        box=stencil->area;
+        pixels=stencil->pixels;
+        if (stencil->atlasCompatible) atlas=parts[0].node;
+    }
+    matrix=basis;
+    return true;
+}
+
 void DisplayList::collectLeaves(std::vector<DlLeaf>& out) const {
     if (stage_) collectLeavesRec(stage_, Movement{1, 0, 0, 1, 0, 0}, 1.0, out, 0);
 }
+static const std::shared_ptr<const Raster>& opaqueUnit() {
+    static const auto unit=[]() -> std::shared_ptr<const Raster> {
+        auto raster=std::make_shared<Raster>();
+        raster->width=raster->height=1;
+        raster->rgba.assign(4,255);
+        return raster;
+    }();
+    return unit;
+}
+
 void DisplayList::collectLeavesRec(uint64_t atom, const Movement& parentWorld, double parentAlpha,
                                    std::vector<DlLeaf>& out, int depthGuard, DrawOrigin origin, bool parentMasked,
                                    bool parentSR, double parentSrX, double parentSrY,
@@ -2582,8 +2705,50 @@ void DisplayList::collectLeavesRec(uint64_t atom, const Movement& parentWorld, d
                                    uint64_t parentMask) const {
     collectNode(nullptr, atom, parentWorld, parentAlpha, out, depthGuard, origin, parentMasked,
                 parentSR, parentSrX, parentSrY, parentSrW, parentSrH, pctMr, pctMg, pctMb, pctMa,
-                pctAr, pctAg, pctAb, pctAa, parentBlend, parentMask);
+                pctAr, pctAg, pctAb, pctAa, parentBlend, parentMask,nullptr);
 }
+
+void DisplayList::collectForWindow(std::vector<DlLeaf>& out,const Presentation& view,bool cull) const {
+    if (!stage_) return;
+    collectNode(nullptr,stage_,Movement{},1,out,0,cull?DrawOrigin::Viewport:DrawOrigin::Stage,
+                false,false,0,0,0,0,1,1,1,1,0,0,0,0,0,0,&view);
+}
+
+Movement DisplayList::windowTransform(uint64_t atom,const Presentation& view) const {
+    auto world=worldTransform(atom);
+    if (view.closeUpScrollY && view.cameraClip) {
+        for (auto* n=node(atom);n;n=node(n->parentAtom)) {
+            if (n->atom!=view.cameraClip) continue;
+            world.ty-=view.closeUpScrollY;
+            break;
+        }
+    }
+    return world;
+}
+
+// At the end of a short stage there is no scenery beyond the map wall.
+// Reflect only background fragments into that margin. Never submit the
+// player, UI, foreground animation or a second copy of the display object.
+static void fillMargin(std::vector<DlLeaf>& layers,size_t begin,size_t end,
+                       float edge,float low,float high) {
+    if (high-low<.1f || !std::isfinite(edge)) return;
+    for (size_t i=begin;i<end;++i) {
+        auto& src=layers[i];
+        if (src.projection || src.shapeMask || src.masked || !src.hasScrollRect) continue;
+        double x0=std::max(double(low),2.*edge-src.srX-src.srW);
+        double x1=std::min(double(high),2.*edge-src.srX);
+        if (x0>=x1) continue;
+        auto copy=src;
+        const Movement mirror{-1,0,0,1,2*edge,0};
+        copy.world=mirror.mul(src.world);
+        if (src.maskSymbol || src.maskRaster) copy.maskWorld=mirror.mul(src.maskWorld);
+        copy.srX=x0;
+        copy.srW=x1-x0;
+        layers.push_back(std::move(copy));
+    }
+}
+
+#include "flash_scaling_grid.inl"
 
 void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
                               const Movement& parentWorld, double parentAlpha,
@@ -2592,16 +2757,19 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
                               double parentSrW, double parentSrH,
                               float pctMr, float pctMg, float pctMb, float pctMa,
                               float pctAr, float pctAg, float pctAb, float pctAa, int parentBlend,
-                              uint64_t parentMask) const {
-    if (depthGuard > 64) return;
+                              uint64_t parentMask,const Presentation* view) const {
+    if (depthGuard > 64 || (view && (atom==view->excluded || view->hidden(atom)))) return;
     const DlNode* n = node(atom);
-    const bool source = origin == DrawOrigin::BitmapData;
-    if (!n || n->actsAsMask || (!source && !n->visible && !n->scrollRectOn && !n->scrollApplied)) return;
+    const bool maskPass=origin==DrawOrigin::AlphaMask;
+    const bool source = origin == DrawOrigin::BitmapData || maskPass || origin==DrawOrigin::LocalPlane;
+    if (view && view->nativeContacts && n && n->contactPlaceholder) return;
+    if (!n || (n->actsAsMask && !maskPass) || (!source && !n->visible && !n->scrollRectOn && !n->scrollApplied)) return;
     // A clipDepth stencil is visible through its masked range only. A
     // BitmapData.draw of the stencil itself has no color output.
     if (source && n->timelineDepth>0 && n->clipDepth>n->timelineDepth) return;
     const auto firstLayer = out.size();
-    BitmapPath placement{path,parentWorld,source ? nullptr : n,{}};
+    BitmapPath placement{path,parentWorld,source ? nullptr : n,{},
+                         origin==DrawOrigin::LocalPlane || (path && path->localPlane)};
     Movement world = parentWorld;
     double alpha = parentAlpha;
     float ctMr = pctMr, ctMg = pctMg, ctMb = pctMb, ctMa = pctMa;
@@ -2609,6 +2777,11 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
     int blend = parentBlend;
     if (!source) {
         world = parentWorld.mul(localMatrix(*n,false));
+        if (view && n->isBitmap && view->fillCount && view->screenFill(atom) &&
+            n->bitmapWidth>0 && n->bitmapHeight>0 && view->right>view->left) {
+            world=Movement{(view->right-view->left)/n->bitmapWidth,0,0,
+                           600.f/n->bitmapHeight,view->left,0};
+        }
         // An edge-on XY basis can still cover visible pixels under
         // perspective. Keep an invertible working plane for this subtree.
         if (n->spatial && std::abs(double(world.a)*world.d-double(world.b)*world.c)<1e-8)
@@ -2619,6 +2792,69 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
         ctAr += pctMr * n->ctAr; ctAg += pctMg * n->ctAg;
         ctAb += pctMb * n->ctAb; ctAa += pctMa * n->ctAa;
         if (n->blendMode != 0) blend = n->blendMode;
+    }
+    // AIR composites a planar subtree in local pixels before perspective
+    // division. A scissor inherited from a 2D ancestor stays in that
+    // ancestor's space, including when the destination is BitmapData.
+    if (n->spatial && !source && !placement.localPlane && n->visible && !parentMasked && !n->maskAtom) {
+        auto localPlane=[&]() {
+            const auto* top=&placement;
+            const DlNode* child=n;
+            while (top->previous) {
+                child=top->local;
+                top=top->previous;
+            }
+            PlaneProjection camera;
+            if (!flashProjection(*n,camera,0,top->local ? top->local : child,true)) return false;
+            if (!top->local) {
+                const auto& m=top->parent;
+                camera=PlaneProjection{m.a,m.b,m.c,m.d,m.tx,m.ty}.compose(camera);
+            }
+            // Pixel centers on a projected plane rotate about texel
+            // centers. Coordinate queries continue to use geometric edges.
+            camera=PlaneProjection{1,0,0,1,.5,.5}.compose(camera)
+                   .compose({1,0,0,1,-.5,-.5});
+            // Only a flat subtree shares a single texture. A child with
+            // its own depth must compose the ancestor matrices in 3D.
+            bool nestedPlane=false;
+            const auto box=displayBounds<true>(*this,n,Movement{},&nestedPlane);
+            if (!box.valid || nestedPlane) return false;
+            // Two transparent texels isolate the edges from the clamp sampler.
+            const float x=std::floor(box.xmin)-2, y=std::floor(box.ymin)-2;
+            Surface local;
+            local.width=std::ceil(box.xmax)+2-x;
+            local.height=std::ceil(box.ymax)+2-y;
+            if (!(local.width>4 && local.height>4 && local.width<=4096 && local.height<=4096 &&
+                  local.width*local.height<=1024*1024)) return false;
+            collectNode(nullptr,atom,Movement{},alpha,local.layers,depthGuard+1,DrawOrigin::LocalPlane,
+                        false,false,0,0,0,0,1,1,1,1,0,0,0,0,Normal,0,view);
+            if (local.layers.empty()) return true;
+            if (local.layers.size()>256) return false;
+            for (auto& part:local.layers) {
+                if (part.projection || part.windowLayer.owner || part.shapeMask || part.maskSymbol)
+                    return false;
+                part.world.tx-=x;
+                part.world.ty-=y;
+                if (part.hasScrollRect) { part.srX-=x; part.srY-=y; }
+                if (part.maskRaster) { part.maskWorld.tx-=x; part.maskWorld.ty-=y; }
+            }
+            DlLeaf leaf;
+            leaf.owner=atom;
+            leaf.name=n->name;
+            leaf.depth=depthGuard;
+            leaf.blendMode=blend;
+            leaf.ctMul[0]=ctMr; leaf.ctMul[1]=ctMg; leaf.ctMul[2]=ctMb; leaf.ctMul[3]=ctMa;
+            leaf.ctAdd[0]=ctAr; leaf.ctAdd[1]=ctAg; leaf.ctAdd[2]=ctAb; leaf.ctAdd[3]=ctAa;
+            leaf.alpha=1;
+            leaf.hasScrollRect=parentSR;
+            leaf.srX=parentSrX; leaf.srY=parentSrY; leaf.srW=parentSrW; leaf.srH=parentSrH;
+            // The projected rectangle spans both end samples in Flash.
+            leaf.world=Movement{1+1/local.width,0,0,1+1/local.height,x,y};
+            if (!composePlane(*n,local,leaf,camera,!top->local)) return false;
+            if (leaf.raster) out.push_back(std::move(leaf));
+            return true;
+        };
+        if (localPlane()) return;
     }
     // A filter consumes the colors of its children. The transform of the
     // filtered object and of its ancestors is applied to the finished
@@ -2642,16 +2878,26 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
     const bool viewport=origin==DrawOrigin::Viewport && !n->spatial;
     const auto childOrigin=viewport && !grouped && !n->filters ? DrawOrigin::Viewport : DrawOrigin::Stage;
     const int groupMode = blend;
+    // A filtered object blends with the backdrop after its own pixels have
+    // been filtered. Subtracting into the empty intermediate erases them.
+    const bool filterBlend=!source && n->filters && n->blendMode!=Normal;
+    if (filterBlend) blend=Normal;
     const double groupAlpha = grouped && !n->cacheRequested ? alpha : 1.;
     if (grouped) {
         blend=Normal;
         if (!n->cacheRequested) alpha=1.;
     }
-    bool masked = parentMasked || n->maskAtom != 0;
-    uint64_t shapeMask = n->maskAtom ? n->maskAtom : parentMask;
+    // An alpha-mask pass reads the stencil itself. Its reverse AS3 link
+    // points at the target and must never be followed recursively.
+    const auto ownMask=maskPass ? uint64_t(0) : n->maskAtom;
+    bool masked = parentMasked || ownMask != 0;
+    uint64_t shapeMask = ownMask ? ownMask : parentMask;
     RtBounds clip{float(parentSrX), float(parentSrY), float(parentSrX + parentSrW),
                   float(parentSrY + parentSrH), parentSR};
-    if (n->scrollRectOn || n->scrollApplied) {
+    const auto parentClip=clip;
+    Movement scrollMask;
+    bool useScrollMask=false;
+    if (origin!=DrawOrigin::LocalPlane && (n->scrollRectOn || n->scrollApplied)) {
         auto shift=commitViewport(*n,world);
         if (!source && !n->visible) return;
         if (n->scrollRectOn) {
@@ -2666,8 +2912,24 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
                 auto y=origin.ty+std::nearbyint(world.d*rect.ymax*4.f)*.25f;
                 rect={std::min(origin.tx,x),std::min(origin.ty,y),
                       std::max(origin.tx,x),std::max(origin.ty,y),rect.valid};
-            } else rect=transformedBounds(rect,world);
+            } else {
+                // A scissor alone would reveal the triangular corners of
+                // the bounding box when the viewport is rotated or skewed.
+                if ((world.b || world.c) && (world.a || world.d)) {
+                    scrollMask=world.mul(Movement::scale(rect.xmax,rect.ymax));
+                    useScrollMask=true;
+                }
+                rect=transformedBounds(rect,world);
+            }
+            if (view && (atom==view->rootClip || atom==view->cameraClip) &&
+                !world.b && !world.c && rect.valid && std::abs(rect.width()-800)<6) {
+                rect.xmin+=view->left;
+                rect.xmax+=view->right-800;
+            }
             if (!intersectClip(clip,rect)) return;
+            // Account for the window framing in both the visible tree and
+            // its relative bitmap/mask paths, after committing the AS3 scroll.
+            if (view && atom==view->cameraClip) shift.y+=view->closeUpScrollY;
             placement.scroll=shift;
             world.tx-=shift.x;
             world.ty-=shift.y;
@@ -2675,9 +2937,11 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
     }
     std::shared_ptr<const Raster> maskRaster;
     const DlNode* snapshotMask=nullptr;
+    const DlNode* atlasMask=nullptr;
+    bool alphaMask=false;
     Movement maskToWorld;
-    if (n->maskAtom) {
-        const auto* mask = node(n->maskAtom);
+    if (ownMask) {
+        const auto* mask = node(ownMask);
         if (!mask) return;
         Movement maskWorld;
         if (!placement.maskMatrix(*this,*mask,maskWorld,source ? n : nullptr)) {
@@ -2686,20 +2950,39 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
             maskWorld=world.mul(relative);
         }
         std::vector<MaskSource> layers;
-        MaskSource direct{mask,{}};
-        bool dynamic=mask->children.empty() ? mask->drawn()
-            : maskSources(*this,*mask,{},layers) && !layers.empty();
-        if (dynamic) {
-            if (layers.size()==1) {
-                direct.node=layers[0].node;
-                maskWorld=maskWorld.mul(layers[0].local);
+        RtBounds box;
+        alphaMask=(n->cacheRequested || n->filterCount) && (mask->cacheRequested || mask->filterCount);
+        if (alphaMask) {
+            // Only the two-sided cacheAsBitmap case uses paint alpha.
+            // Apply the transform before painting. Filter radii and shadow
+            // offsets are in destination pixels even under a mirrored mask.
+            if (!maskWorld.b && !maskWorld.c) {
+                maskWorld.tx=std::nearbyint(maskWorld.tx*4)*.25f;
+                maskWorld.ty=std::nearbyint(maskWorld.ty*4)*.25f;
             }
+            auto area=displayBounds<true>(*this,mask,maskWorld);
+            if (!area.valid) return;
+            box={std::floor(area.xmin),std::floor(area.ymin),std::ceil(area.xmax),std::ceil(area.ymax),true};
+            if (!(box.width()>0 && box.height()>0) || !std::isfinite(box.width()+box.height())) return;
+            if (!intersectClip(clip,box)) return;
+            float scale=std::min(1.f,2048.f/std::max(box.width(),box.height()));
+            Surface surface;
+            surface.width=std::ceil(box.width()*scale);
+            surface.height=std::ceil(box.height()*scale);
+            auto map=Movement::scale(surface.width/box.width(),surface.height/box.height())
+                .mul(Movement::translate(-box.xmin,-box.ymin));
+            collectNode(nullptr,ownMask,map.mul(maskWorld),mask->alpha,surface.layers,depthGuard+1,
+                        DrawOrigin::AlphaMask,false,false,0,0,0,0,1,1,1,mask->ctMa,
+                        0,0,0,mask->ctAa,Normal,0,nullptr);
+            maskRaster=alphaCoverage(*mask,surface);
+            if (!maskRaster) return;
+            maskToWorld={box.width(),0,0,box.height(),box.xmin,box.ymin};
+        } else if (maskSources(*this,*mask,{},layers) &&
+                   localStencil(*this,*mask,layers,maskWorld,box,maskRaster,atlasMask,placement.inSnapshot())) {
+            if (!box.valid) return;
             const bool aligned=!maskWorld.b && !maskWorld.c;
-            RtBounds box;
-            auto* sources=layers.size()>1 ? layers.data() : &direct;
-            if (!graphicsMask(sources,layers.size()>1 ? layers.size():1,aligned,box,maskRaster)) return;
             RtBounds region;
-            if (aligned && placement.inSnapshot()) {
+            if (aligned && (placement.inSnapshot() || !maskRaster)) {
                 // Quantize translation and geometry separately. AIR projects
                 // twips through a float scale before rounding quarter pixels.
                 maskWorld.tx=std::nearbyint(maskWorld.tx*4.f)*.25f;
@@ -2714,7 +2997,10 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
             if (!intersectClip(clip,region)) return;
             if (maskRaster) maskToWorld=maskWorld.mul(
                 Movement{box.width(),0,0,box.height(),box.xmin,box.ymin});
-            else shapeMask=parentMask;
+            else if (atlasMask && !parentMask) {
+                snapshotMask=atlasMask;
+                maskToWorld=maskWorld;
+            } else shapeMask=parentMask;
         } else {
             if (!intersectClip(clip,displayBounds(*this,mask,maskWorld))) return;
             if (placement.inSnapshot()) {
@@ -2731,6 +3017,29 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
                     maskToWorld=maskWorld;
                 }
             }
+        }
+    }
+    if (n->opaqueRGB>=0 && !maskPass) {
+        // The opaque underlay fills the object's local bounds, including
+        // gaps. It has no display child, hit area or per-pixel alpha of its
+        // own. Share one texel across all sizes and colors.
+        const auto b=displayBounds(*this,n,Movement{});
+        if (b.valid && b.width()>0 && b.height()>0) {
+            DlLeaf bg;
+            bg.owner=atom;
+            bg.depth=depthGuard;
+            bg.raster=opaqueUnit();
+            bg.sampling=DlLeaf::Sampling::Point;
+            const float inclusive=n->timelineDepth>0 ? 1.f : 0.f;
+            bg.imageWidth=b.width()+inclusive; bg.imageHeight=b.height()+inclusive;
+            bg.world=world.mul(Movement{1,0,0,1,b.xmin,b.ymin});
+            bg.blendMode=blend;
+            bg.masked=masked;
+            bg.shapeMask=shapeMask;
+            bg.hasScrollRect=clip.valid;
+            bg.srX=clip.xmin; bg.srY=clip.ymin; bg.srW=clip.width(); bg.srH=clip.height();
+            for (int c=0;c<3;++c) bg.ctMul[c]=float((n->opaqueRGB>>(16-8*c))&255)/255.f;
+            out.push_back(std::move(bg));
         }
     }
     if (n->bitmapData) {
@@ -2762,7 +3071,16 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
         };
         // Finish blends in bitmap space before applying the Bitmap's own
         // alpha, transform or blend mode to the composed pixels.
-        const bool group=alpha!=1 || blend!=Normal || ctMa!=1 || ctAa!=0;
+        // When shrinking a composite Bitmap in a snapshot, sample the
+        // completed texels. Scaling the individual layer edges would
+        // invent partial coverage at interior seams.
+        const bool reduce=!surface.layers.empty() && !n->bitmapSmooth && !world.b && !world.c &&
+                          (std::abs(world.a)<1 || std::abs(world.d)<1) &&
+                          (placement.inSnapshot() || (surface.width*surface.height<=1024*1024 &&
+                           std::any_of(surface.layers.begin(),surface.layers.end(),[](const DlLeaf& layer) {
+                               return layer.world.b || layer.world.c;
+                           })));
+        const bool group=reduce || alpha!=1 || blend!=Normal || ctMa!=1 || ctAa!=0;
         auto merged=n->isBitmap ? isolatedBitmap(surface,group) : nullptr;
         if (merged) {
             DlLeaf leaf;
@@ -2808,6 +3126,9 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
         std::shared_ptr<const Raster> coverage;
         Movement toWorld;
         bool rectangular=false;
+        std::vector<MaskSource> pending;
+        std::shared_ptr<const WindowStencil> stencil;
+        const DlNode* atlas=nullptr;
     };
     std::vector<DepthMask> masks;
     std::vector<uint64_t> maskObjects;
@@ -2816,68 +3137,158 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
         if (!child) continue;
         if (child->maskAtom && !child->actsAsMask) maskObjects.push_back(child->maskAtom);
         if (child->clipDepth > child->timelineDepth && child->timelineDepth > 0) {
-            const auto matrix=world.mul(localMatrix(*child));
+            auto matrix=world.mul(localMatrix(*child));
             DepthMask mask{child->timelineDepth,child->clipDepth,atom,displayBounds(*this,child,matrix)};
             // A clipDepth can be a vector tween (or a MovieClip holding
             // one). Its coverage must be frozen in this frame's space.
             std::vector<MaskSource> parts;
-            if ((child->drawn() || !child->children.empty()) &&
-                maskSources(*this,*child,{},parts) && !parts.empty()) {
+            bool skipDepth=false;
+            if (maskSources(*this,*child,{},parts) && !parts.empty()) {
+                bool multi=parts.size()>1 && std::any_of(parts.begin(),parts.end(),
+                    [](const auto& p){return !p.node->drawn();});
                 RtBounds box;
-                if (graphicsMask(parts.data(),parts.size(),!matrix.b && !matrix.c,box,mask.coverage)) {
+                if (!multi && localStencil(*this,*child,parts,matrix,box,mask.coverage,mask.atlas,
+                                           placement.inSnapshot(),&skipDepth)) {
                     mask.bounds=transformedBounds(box,matrix);
                     mask.toWorld=matrix.mul(Movement{box.width(),0,0,box.height(),box.xmin,box.ymin});
                     mask.rectangular=!mask.coverage;
-                } else mask.bounds={};
+                } else if (multi) {
+                    for (auto& part:parts) part.local=matrix.mul(part.local);
+                    auto area=mask.bounds;
+                    if (area.valid && clip.valid && !intersectClip(area,clip)) area={};
+                    if (area.valid && viewport && !intersectClip(area,{view ? view->left : 0.f,0,
+                                                                      view ? view->right : 800.f,600,true})) area={};
+                    mask.bounds=area;
+                    if (area.valid) mask.pending=std::move(parts);
+                }
             }
-            masks.push_back(std::move(mask));
             maskObjects.push_back(atom);
+            if (skipDepth) continue;
+            // AIR pops clip ranges as a stack. If a later stencil crosses
+            // an outer end depth, the outer scope also stays active.
+            for (auto& prior:masks) if (prior.from<mask.from && mask.from<=prior.to)
+                prior.to=std::max(prior.to,mask.to);
+            masks.push_back(std::move(mask));
         }
     }
+    int precedingDepth=0;
+    std::vector<DepthMask*> activeMasks;
     for (auto c : n->children) {
         const auto* child = node(c);
-        if (!child || std::find(maskObjects.begin(), maskObjects.end(), c) != maskObjects.end()) continue;
+        if (!child) continue;
+        if (child->timelineDepth>0) precedingDepth=child->timelineDepth;
+        if (std::find(maskObjects.begin(), maskObjects.end(), c) != maskObjects.end()) continue;
         RtBounds region = clip;
         bool clipped = masked, visible = true;
         uint64_t childMask = shapeMask;
-        const DepthMask* vectorMask=nullptr;
-        for (const auto& mask : masks) {
-            if (child->timelineDepth <= mask.from || child->timelineDepth > mask.to) continue;
+        activeMasks.clear();
+        for (auto& mask : masks) {
+            // addChild() places an object between authored depths. An open
+            // clip remains in force until the next placement ends its range.
+            // Never give a script child ownership of a timeline slot.
+            if (precedingDepth<mask.from || precedingDepth>mask.to ||
+                (precedingDepth==mask.from && child->timelineDepth>0)) continue;
             clipped = true;
             if (!mask.rectangular) {
                 childMask=mask.atom;
-                vectorMask=mask.coverage ? &mask : nullptr;
+                if (mask.coverage || !mask.pending.empty()) activeMasks.push_back(&mask);
             }
             if (!intersectClip(region, mask.bounds)) { visible = false; break; }
         }
         size_t first=out.size();
-        if (visible) collectNode(&placement, c, world, alpha, out, depthGuard + 1, childOrigin, clipped, region.valid,
-            region.xmin, region.ymin, region.width(), region.height(),
-            ctMr, ctMg, ctMb, ctMa, ctAr, ctAg, ctAb, ctAa, blend, childMask);
-        if (vectorMask) for (size_t j=first;j<out.size();++j) {
-            auto& leaf=out[j];
-            if (leaf.shapeMask!=childMask) continue;
-            leaf.shapeMask=0;
-            leaf.maskRaster=vectorMask->coverage;
-            leaf.maskWorld=vectorMask->toWorld;
+        // A timeline stencil clips the filtered output, not the blur input.
+        const auto& inputClip=child->filters ? clip : region;
+        if (visible) collectNode(&placement, c, world, alpha, out, depthGuard + 1, childOrigin, clipped, inputClip.valid,
+            inputClip.xmin, inputClip.ymin, inputClip.width(), inputClip.height(),
+            ctMr, ctMg, ctMb, ctMa, ctAr, ctAg, ctAb, ctAa, blend, childMask,view);
+        if (out.size()==first) continue;
+        if (child->filters && region.valid && !masks.empty()) {
+            for (size_t i=first;i<out.size();++i) {
+                auto& leaf=out[i];
+                RtBounds visibleArea=region;
+                if (leaf.hasScrollRect && !intersectClip(visibleArea,
+                    {float(leaf.srX),float(leaf.srY),float(leaf.srX+leaf.srW),float(leaf.srY+leaf.srH),true})) {
+                    leaf.alpha=0;
+                    continue;
+                }
+                leaf.hasScrollRect=true;
+                leaf.srX=visibleArea.xmin; leaf.srY=visibleArea.ymin;
+                leaf.srW=visibleArea.width(); leaf.srH=visibleArea.height();
+            }
+        }
+        for (auto* vectorMask:activeMasks) {
+            const auto& maskOwner=*node(vectorMask->atom);
+            if (!vectorMask->pending.empty()) {
+                // Snapshotting a clip before addChild can leave only a tiny
+                // placeholder in an otherwise enormous range. Fit the stencil
+                // to that child's ink, without changing its script bounds.
+                auto area=vectorMask->bounds;
+                bool perChild=placement.inSnapshot() && !child->filters && !child->spatial &&
+                              (area.width()>2048 || area.height()>2048);
+                if (perChild) {
+                    auto ink=displayBounds(*this,child,world.mul(localMatrix(*child)));
+                    if (ink.valid) {
+                        RtBounds box{std::floor(ink.xmin)-1,std::floor(ink.ymin)-1,
+                                     std::ceil(ink.xmax)+1,std::ceil(ink.ymax)+1,true};
+                        if (!intersectClip(area,box)) {out.resize(first); break;}
+                    }
+                }
+                auto stencil=timelineStencil(*this,maskOwner,vectorMask->pending,area);
+                if (!perChild) vectorMask->pending.clear();
+                if (!stencil) continue;
+                vectorMask->stencil=stencil;
+                vectorMask->coverage=stencil->pixels;
+                vectorMask->toWorld={area.width(),0,0,area.height(),area.xmin,area.ymin};
+            }
+            // A bitmap snapshot may already contain masked sprites. On the
+            // final viewport, isolate those layers before applying the outer
+            // contour. Do not replace their own masks or read pixels back.
+            const bool isolate=activeMasks.size()==1 && vectorMask->stencil && childOrigin==DrawOrigin::Viewport &&
+                child->isBitmap && !child->spatial && !child->filters && out.size()>first+1 &&
+                std::none_of(out.begin()+first,out.end(),[](const DlLeaf& leaf){return leaf.windowLayer.owner!=0;});
+            for (size_t j=first;j<out.size();++j) {
+                auto& leaf=out[j];
+                if (isolate) {
+                    if (leaf.shapeMask==childMask) leaf.shapeMask=0;
+                    leaf.windowLayer={c,Normal,1,vectorMask->stencil};
+                    continue;
+                }
+                applyStencil(maskOwner,leaf,vectorMask->coverage,vectorMask->toWorld,vectorMask->atlas);
+            }
         }
     }
     // Freeze coverage for BitmapData.draw. A later graphics.clear() or
     // transfer of the mask to another owner cannot change this snapshot.
-    if (maskRaster || snapshotMask) for (size_t i=firstLayer;i<out.size();++i) {
+    if (!source && out.size()>firstLayer && n->scalingGrid().valid)
+        scaleVectorGrid(*this,*n,parentWorld,world,out,firstLayer);
+    const auto* maskOwner=maskRaster ? node(ownMask) : nullptr;
+    if (maskOwner && alphaMask) compositeMaskInput(*n,out,firstLayer);
+    if (maskOwner || snapshotMask) for (size_t i=firstLayer;i<out.size();++i) {
         auto& leaf=out[i];
-        if (leaf.shapeMask!=n->maskAtom) continue;
         if (snapshotMask) {
+            if (leaf.shapeMask!=ownMask) continue;
             leaf.maskMovieId=snapshotMask->movieId;
             leaf.maskSymbol=snapshotMask->charId;
-        } else leaf.maskRaster=maskRaster;
-        leaf.maskWorld=maskToWorld;
-        leaf.shapeMask=0;
+            leaf.maskWorld=maskToWorld;
+            leaf.shapeMask=0;
+        } else applyStencil(*maskOwner,leaf,maskRaster,maskToWorld,atlasMask);
+    }
+    if (useScrollMask && out.size()>firstLayer) {
+        // The mask transform carries the four edges. All scrollRects can
+        // share a single texel, even when the camera moves each frame.
+        const auto& unit=opaqueUnit();
+        for (size_t i=firstLayer;i<out.size();++i)
+            applyStencil(*n,out[i],unit,scrollMask,nullptr);
     }
     if (grouped && out.size()>firstLayer)
         compositeContainer(*n,out,firstLayer,groupMode,groupAlpha,viewport);
     if (n->filters && out.size() > firstLayer) {
-        renderDisplayFilters(*n,displayBounds(*this,n,Movement{}),world,alpha,clip,out,firstLayer,!postColor,viewport);
+        // The object's mask/scrollRect has already clipped the input.
+        // Only the ancestor clip limits the resulting halo or shadow.
+        renderDisplayFilters(*n,displayBounds(*this,n,Movement{}),world,alpha,parentClip,out,firstLayer,!postColor,viewport);
+        if (filterBlend) for (size_t i=firstLayer;i<out.size();++i) {
+            if (out.size()==firstLayer+1 || out[i].blendMode==Normal) out[i].blendMode=groupMode;
+        }
         if (postColor) for (size_t i=firstLayer;i<out.size();++i) {
             // If the surface was too large, keep the color on the fallback
             // layers too. Their local transforms may still be non-identity.
@@ -2887,6 +3298,50 @@ void DisplayList::collectNode(const BitmapPath* path, uint64_t atom,
                 leaf.ctMul[k]*=postMul[k];
                 leaf.ctAdd[k]=leaf.ctAdd[k]*postMul[k]+postAdd[k];
             }
+        }
+    }
+    if (view && (atom==view->backdrop || atom==view->terrain) &&
+        !world.b && !world.c && !n->spatial && out.size()>firstLayer) {
+        const bool bg=atom==view->backdrop;
+        float width=bg?n->bitmapWidth:view->terrainWidth;
+        if (bg && n->bitmapData) {
+            auto it=surfaces.find(n->bitmapData);
+            if (it!=surfaces.end()) width=float(it->second.width);
+        }
+        float start=world.tx,stop=world.tx+world.a*width;
+        const size_t end=out.size();
+        if (stop-start>=796) {
+            fillMargin(out,firstLayer,end,start,view->left,std::min(start,0.f));
+            fillMargin(out,firstLayer,end,stop,std::max(stop,800.f),view->right);
+        }
+    }
+    // Draw after the terrain's extended edges, before fighters and their
+    // effects. All feet share one soft contact texture. It never samples a
+    // character, child sprite, mask, attack effect or stage framebuffer.
+    if (view && atom==view->terrain && view->shadowCount && !source) {
+        static const auto penumbra=[] {
+            auto p=std::make_shared<Raster>();
+            p->width=96; p->height=32;
+            p->rgba.resize(4*96*32);
+            for (int j=0;j<32;++j) for (int i=0;i<96;++i) {
+                float x=(i-47.5f)/48,y=(j-15.5f)/16;
+                float v=std::max(0.f,1-x*x-y*y);
+                auto q=&p->rgba[4*(j*96+i)];
+                q[0]=7; q[1]=6; q[2]=22;
+                q[3]=uint8_t(v*v*(1.4f-.4f*v)*249);
+            }
+            return p;
+        }();
+        for (unsigned i=0;i<view->shadowCount;++i) {
+            auto& s=view->shadows[i];
+            DlLeaf leaf;
+            leaf.name="contactShadow";
+            leaf.raster=penumbra;
+            leaf.sampling=DlLeaf::Sampling::Linear;
+            leaf.imageWidth=96; leaf.imageHeight=32;
+            leaf.alpha=s.alpha;
+            leaf.world=Movement{s.w/96,0,0,s.h/32,s.x-s.w*.5f,s.y-s.h*.5f};
+            out.emplace_back(std::move(leaf));
         }
     }
     // Finish compositing in the local plane. Nested spatial children have

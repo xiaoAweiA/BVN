@@ -1,7 +1,12 @@
 // Flash API 兼容层（P0 #4 扩展）：Dictionary、ByteArray、XML/XMLList 占位、EmbeddedMovieClip、ApplicationDomain、
 // Loader/LoaderInfo、TextField/TextFormat、SimpleButton、Graphics、TweenLite 等最小真实实现（接入原版启动链）。
 // 目标：让 FighterTester.initialize → MainGame.initlize → ResUtils.initalize 的调用链能真实跑到缺什么报什么。
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include "flash_api.hpp"
+#include "bvn/domain_memory.hpp"
 #include "io/flash_io.hpp"
 #include "mods/mod_assets.hpp"
 #include "io/flash_loader_info.hpp"
@@ -205,6 +210,19 @@ void flashApiRegisterEmbeddedBytes(const std::string& clsName,const std::vector<
     std::string name=clsName;
     std::replace(name.begin(),name.end(),':','.');
     g_embedBytes[{domainId,name}]=bytes;
+    // SymbolClass may point at an existing exported class inherited from
+    // the parent domain. Its constructor runs in the defining domain.
+    // Only associate exact public QNames, never search siblings by tail.
+    std::string qname=name;
+    const auto dot=qname.rfind('.');
+    if (dot!=std::string::npos) qname[dot]=':';
+    int owner=-1;
+    for (int d=as3rt_domain_parent(domainId), depth=0; d>=0 && depth<32;
+         d=as3rt_domain_parent(d),++depth) {
+        if (!as3rt_domain_exported_class(d,qname)) break;
+        owner=d;
+    }
+    if (owner>=0) g_embedBytes.try_emplace(std::make_pair(owner,name),bytes);
 }
 static uint64_t baHandle(uint64_t obj) { return as3rt_tag_of(obj) == 7 ? as3rt_payload(obj) : 0; }
 bool flashApiIsByteArray(uint64_t obj) { return g_ba.count(baHandle(obj))!=0; }
@@ -213,7 +231,7 @@ std::shared_ptr<const std::vector<uint8_t>> flashApiSnapshotBytes(uint64_t obj) 
     if (it==g_ba.end()) return {};
     const auto& storage=it->second;
     if (storage.length==storage.view().size()) return storage.bytes;
-    return std::make_shared<const std::vector<uint8_t>>(
+    return std::make_shared<std::vector<uint8_t>>(
         storage.view().begin(),storage.view().begin()+storage.length);
 }
 bool flashApiShareFullBytes(uint64_t obj,const std::shared_ptr<std::vector<uint8_t>>& bytes) {
@@ -268,6 +286,7 @@ uint64_t FlashApi::byteArrayCtorHost(uint64_t self, int argc, uint64_t* argv) {
         auto it=g_embedBytes.find({as3rt_domain_current(),cn});
         if (it != g_embedBytes.end()) {
             v = it->second;
+            buffer.length=v.size();
             as3rt_set_prop(self, "length", as3rt_int((int)v.size()));
             return as3rt_undefined();
         }
@@ -382,6 +401,57 @@ static uint64_t writeText(uint64_t self,const std::string& text,bool prefix) {
 }
 uint64_t FlashApi::byteArrayWriteUTF(uint64_t self,int argc,uint64_t* argv) {
     return writeText(self,argStr(argc,argv,0),true);
+}
+static UINT stringCodePage(std::string name) {
+    for (char& c:name) if (c>='A' && c<='Z') c+=32;
+    if (name=="utf-8" || name=="utf8") return CP_UTF8;
+    if (name=="gbk" || name=="gb2312" || name=="cp936") return 936;
+    if (name=="gb18030") return 54936;
+    if (name=="big5") return 950;
+    if (name=="shift_jis" || name=="shift-jis") return 932;
+    if (name=="ascii" || name=="us-ascii") return 20127;
+    if (name=="iso-8859-1") return 28591;
+    if (name=="windows-1252") return 1252;
+    if (name=="utf-16" || name=="utf-16le" || name=="unicode") return 1200;
+    if (name=="utf-16be") return 1201;
+    return CP_ACP;
+}
+static std::string transcodeBytes(const std::string& bytes,UINT from,UINT to) {
+    if (from==to || bytes.empty()) return bytes;
+    std::wstring wide;
+    if (from==1200 || from==1201) {
+        wide.resize(bytes.size()/2);
+        for (size_t i=0;i<wide.size();++i)
+            wide[i]=uint8_t(bytes[2*i+(from==1201)]) | uint8_t(bytes[2*i+(from==1200)])<<8;
+    } else {
+        int n=MultiByteToWideChar(from,0,bytes.data(),int(bytes.size()),nullptr,0);
+        if (n<=0) return {};
+        wide.resize(n);
+        MultiByteToWideChar(from,0,bytes.data(),int(bytes.size()),wide.data(),n);
+    }
+    if (to==1200 || to==1201) {
+        std::string result(reinterpret_cast<const char*>(wide.data()),wide.size()*2);
+        if (to==1201) for (size_t i=0;i<result.size();i+=2) std::swap(result[i],result[i+1]);
+        return result;
+    }
+    int n=WideCharToMultiByte(to,0,wide.data(),int(wide.size()),nullptr,0,nullptr,nullptr);
+    if (n<=0) return {};
+    std::string result(n,0);
+    WideCharToMultiByte(to,0,wide.data(),int(wide.size()),result.data(),n,nullptr,nullptr);
+    return result;
+}
+uint64_t FlashApi::byteArrayWriteMultiByte(uint64_t self,int argc,uint64_t* argv) {
+    return writeText(self,transcodeBytes(argStr(argc,argv,0),CP_UTF8,stringCodePage(argStr(argc,argv,1))),false);
+}
+uint64_t FlashApi::byteArrayReadMultiByte(uint64_t self,int argc,uint64_t* argv) {
+    auto& b=g_ba[baHandle(self)];
+    const auto count=asUint(argAt(argc,argv,0));
+    auto from=stringCodePage(argStr(argc,argv,1));
+    if (from==CP_UTF8) return b.readText(count);
+    if (!b.prepareRead(count)) return as3rt_undefined();
+    auto start=b.view().begin()+b.position;
+    b.position+=count;
+    return as3rt_make_string(transcodeBytes(std::string(start,start+count),from,CP_UTF8));
 }
 uint64_t FlashApi::byteArrayWriteUTFBytes(uint64_t self,int argc,uint64_t* argv) {
     return writeText(self,argStr(argc,argv,0),false);
@@ -576,6 +646,34 @@ uint64_t FlashApi::embeddedClipDataHost(uint64_t self, int, uint64_t*) {
 }
 
 // ---- ApplicationDomain ----
+static uint8_t* borrowDomainBytes(uint64_t atom,bool write,size_t& length) {
+    auto it=g_ba.find(baHandle(atom));
+    if (it==g_ba.end()) return nullptr;
+    auto& storage=it->second;
+    length=storage.length;
+    if (length<minDomainBytes || (write && !storage.writable())) return nullptr;
+    return storage.bytes->data();
+}
+void installDomainMemory(uint64_t ad) {
+    bindDomainBytes(borrowDomainBytes);
+    as3rt_set_prop(ad,"MIN_DOMAIN_MEMORY_LENGTH",as3rt_int(int(minDomainBytes)));
+    as3rt_class_add_getter(ad,"domainMemory",as3rt_make_host_function("getDomainMemory",+[](uint64_t obj,int,uint64_t*) {
+        int id=int(as3rt_to_number(as3rt_get_own_prop(obj,"__domainId")));
+        return domainBuffer(id);
+    }));
+    as3rt_class_add_setter(ad,"domainMemory",as3rt_make_host_function("setDomainMemory",+[](uint64_t obj,int argc,uint64_t* argv) {
+        int id=int(as3rt_to_number(as3rt_get_own_prop(obj,"__domainId")));
+        auto atom=argAt(argc,argv,0);
+        if (as3rt_tag_of(atom)==4 || as3rt_tag_of(atom)==5) setDomainBuffer(id,0);
+        else if (auto* buffer=byteArrayArgument(atom)) {
+            if (buffer->length<minDomainBytes)
+                as3rt_raise_error("Error","Error #1506: The specified range is invalid.");
+            else setDomainBuffer(id,atom);
+        }
+        return as3rt_undefined();
+    }));
+}
+
 uint64_t FlashApi::applicationDomainCtorHost(uint64_t self, int argc, uint64_t* argv) {
     // A null parent exposes the system definitions alone. The caller's
     // domain is inherited only when supplied explicitly to this constructor.

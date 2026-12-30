@@ -16,14 +16,22 @@ struct PSIn {
     float2 uv : TEXCOORD0;
     nointerpolation float4 col : COLOR0;
     nointerpolation float4 offset : COLOR1;
+    nointerpolation float4 edge : TEXCOORD2;
 };
+float quadCoverage(float2 uv, float4 edge) {
+    float2 p = uv - edge.zw;
+    float2 coverage = saturate(min(p, 1-p) / max(edge.xy, 1e-7) + 0.5);
+    return coverage.x * coverage.y;
+}
 float4 spriteColor(float2 uv, PSIn i) {
     float4 t = tex.Sample(samp, uv);
     // ColorTransform and ColorMatrixFilter operate on straight RGBA.
     t.rgb = t.a > 0 ? t.rgb / t.a : 0;
     // The vertex stage already folded the object's transform into
     // its tint. Apply the resulting offset in straight color space.
-    return saturate(t * i.col + i.offset);
+    float4 c = saturate(t * i.col + i.offset);
+    if (i.edge.x > 0) c.a *= quadCoverage(i.uv, i.edge);
+    return c;
 }
 
 float2 pixelUV(float2 uv) {
@@ -52,6 +60,12 @@ float maskCoverage(float2 pos, bool projected, bool isVector) {
         maskUV /= divisor;
     }
 #endif
+    float coverage = 1;
+    if (isVector && !projected && (maskU.y != 0 || maskV.x != 0)) {
+        float2 du = float2(maskU.x, maskV.x), dv = float2(maskU.y, maskV.y);
+        coverage = quadCoverage(maskUV, float4(sqrt(du*du + dv*dv), (du+dv)*0.125));
+        maskUV = saturate(maskUV);
+    }
     if (any(maskUV < 0) || any(maskUV > 1)) { discard; return 0; }
     if (isVector) {
         // Reconstruct the vector boundary on the device's quarter-pixel
@@ -65,7 +79,7 @@ float maskCoverage(float2 pos, bool projected, bool isVector) {
             float2 delta = round(4 * (q - edge) / footprint) * 0.25;
             maskUV = (edge + clamp(delta, -0.5, 0.5)) / size;
         }
-        return maskTex.SampleLevel(maskSampler, maskUV, 0).a;
+        return coverage * maskTex.SampleLevel(maskSampler, maskUV, 0).a;
     }
     return maskTex.SampleLevel(samp, maskUV, 0).a;
 }

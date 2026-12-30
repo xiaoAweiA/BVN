@@ -1,6 +1,7 @@
 // BitmapData remains a list of immutable drawing commands until a pixel operation
 // needs the composed image. No GPU readback or per-frame CPU filter passes.
 #include "flash_pixels.hpp"
+#include "display/flash_projection.hpp"
 #include "flash_pixel_workers.hpp"
 #include "bvn/texture_cache.hpp"
 #include "flash_filters.hpp"
@@ -600,6 +601,55 @@ struct BitmapSampleAxis {
     }
 };
 
+static FilterMargins surfaceMargins(const RtFilter& filter) {
+    // The blur kernel needs transparent neighbours even for an
+    // inner shadow. These temporary margins do not change AS3 bounds.
+    auto margins=bitmapFilterMargins(filter);
+    if (filter.inner) {
+        margins.left=margins.right=std::max(margins.left,margins.right);
+        margins.top=margins.bottom=std::max(margins.top,margins.bottom);
+    }
+    return margins;
+}
+
+// Quarter-pixel span endpoints for a transformed bitmap. Computing the
+// four edge intersections once per scan line keeps interior pixels cheap.
+struct RotatedCoverage {
+    struct Point { float x,y; };
+    Point corners[4]{};
+    float l[4],r[4],left=0,right=0;
+    void prepare(const Movement& m,const RtBounds& b) {
+        int i=0;
+        for (auto x:{b.xmin,b.xmax}) for (auto y:{b.ymin,b.ymax}) {
+            auto& p=corners[i++];
+            m.apply(x,y,p.x,p.y);
+            p.x=std::round(p.x*4);p.y=std::round(p.y*4);
+        }
+        std::swap(corners[2],corners[3]);
+    }
+    void row(int y) {
+        left=-INFINITY;right=INFINITY;
+        for(int j=0;j<4;++j) {
+            float h=float(4*y+j);
+            l[j]=INFINITY;r[j]=-INFINITY;
+            for (int k=0;k<4;++k) {
+                auto a=corners[k],b=corners[(k+1)%4];
+                if ((a.y>h)==(b.y>h)) continue;
+                float t=std::round(a.x+(h-a.y)*(b.x-a.x)/(b.y-a.y));
+                l[j]=std::min(l[j],t);r[j]=std::max(r[j],t);
+            }
+            left=std::max(left,l[j]);right=std::min(right,r[j]);
+        }
+    }
+    float coverage(int x) const {
+        float start=4.f*x;
+        if(start>=left && start+4<=right)return 1;
+        float total=0;
+        for (int j=0;j<4;++j)
+            total+=std::max(0.f,std::min(start+4,r[j])-std::max(start,l[j]));
+        return total/16;
+    }
+};
 struct LayerBounds {float x0,x1,y0,y1;};
 static LayerBounds layerBounds(const DlLeaf& lf,const RtBounds& box) {
     const auto& m=lf.world;
@@ -630,8 +680,8 @@ static LayerBounds layerBounds(const DlLeaf& lf,const RtBounds& box) {
 // The renderer consumes the same immutable mask, in normalized UV space.
 // Axis-aligned masks already have their outer edge covered by layerBounds.
 // Clamp that last fractional pixel and sample interior holes independently.
-static unsigned maskAlpha(const Raster& mask,const Movement& m,int x,int y) {
-    float dx=x+.5f-m.tx,dy=y+.5f-m.ty;
+static unsigned maskAt(const Raster& mask,const Movement& m,float px,float py) {
+    float dx=px-m.tx,dy=py-m.ty;
     float det=m.a*m.d-m.b*m.c;
     if (!det) return 0;
     float u=(dx*m.d-dy*m.c)/det,v=(dy*m.a-dx*m.b)/det;
@@ -679,7 +729,7 @@ static bool intersectSamples(const Raster& mask,const Movement& m,int x,int y,
 // A sample grid only proves inequality. A match still requires an exact
 // comparison. Both paths use the same source, transform and color math.
 template<bool sample=false,bool trackCoverage=false>
-Pixels flatten(const Surface& s,const std::vector<RtFilter>& filters={},bool preserveGaps=false) {
+Pixels flatten(const Surface& s,const std::vector<RtFilter>& filters={},bool preserveGaps=false, double opacity=1) {
     LoadProfile bitmapCost;
     double readsMs=0;
     auto next=filters.begin();
@@ -774,6 +824,9 @@ Pixels flatten(const Surface& s,const std::vector<RtFilter>& filters={},bool pre
                 continue;
             }
         }
+        const bool rotated=(m.b || m.c) && lf.sampling!=DlLeaf::Sampling::Inherit;
+        RotatedCoverage spans;
+        if (rotated) spans.prepare(m,box);
         bool axisAligned=lf.sampling!=DlLeaf::Sampling::Inherit && !m.b && !m.c;
         bool nearest=axisAligned && lf.sampling==DlLeaf::Sampling::Point &&
                      !lf.u0 && !lf.v0 && lf.u1==1 && lf.v1==1;
@@ -783,6 +836,7 @@ Pixels flatten(const Surface& s,const std::vector<RtFilter>& filters={},bool pre
             row.set(m.d,m.ty,box.ymin,box.height(),source.height);
         }
         for (int y=top; y<h && y<y1; y+=dy) {
+            if(rotated) spans.row(y);
             const auto iy=nearest ? row.sample(y,source.height) : 0;
             for (int x=left; x<w && x<x1; x+=dx) {
                 float coverage=1;
@@ -790,6 +844,10 @@ Pixels flatten(const Surface& s,const std::vector<RtFilter>& filters={},bool pre
                     coverage=(std::min(x+1.f,x1)-std::max(float(x),x0))*
                              (std::min(y+1.f,y1)-std::max(float(y),y0));
                     if (coverage<=0) continue;
+                }
+                if(rotated) {
+                    coverage=spans.coverage(x);
+                    if(coverage<=0)continue;
                 }
                 unsigned exactAlpha=256;
                 if (coverage!=1 && lf.sampling==DlLeaf::Sampling::VectorRect && lf.maskRaster &&
@@ -806,7 +864,7 @@ Pixels flatten(const Surface& s,const std::vector<RtFilter>& filters={},bool pre
                     float lx=x+.5f-m.tx, ly=y+.5f-m.ty;
                     float u=((lx*m.d-ly*m.c)/det-box.xmin)/box.width();
                     float v=((ly*m.a-lx*m.b)/det-box.ymin)/box.height();
-                    if (axisAligned) {
+                    if (axisAligned || rotated) {
                         u=std::clamp(u,0.f,1.f); v=std::clamp(v,0.f,1.f);
                     } else if (!(u>=0 && u<1 && v>=0 && v<1)) continue;
                     const float su=lf.u0+(lf.u1-lf.u0)*u,sv=lf.v0+(lf.v1-lf.v0)*v;
@@ -819,7 +877,7 @@ Pixels flatten(const Surface& s,const std::vector<RtFilter>& filters={},bool pre
                     }
                 }
                 auto stencil=exactAlpha<256 ? exactAlpha :
-                    lf.maskRaster ? maskAlpha(*lf.maskRaster,lf.maskWorld,x,y) : 255u;
+                    lf.maskRaster ? maskAt(*lf.maskRaster,lf.maskWorld,x+.5f,y+.5f) : 255u;
                 if (!stencil) continue;
                 int mode=lf.blendMode;
                 if constexpr (trackCoverage) {
@@ -842,8 +900,9 @@ Pixels flatten(const Surface& s,const std::vector<RtFilter>& filters={},bool pre
                 if (channels) channels->apply(p,c);
                 else std::memcpy(c,p,4);
                 if (lf.colorMatrix) matrixPixel(c,lf.colorMatrix->data());
-                if (stencil!=255) c[3]=uint8_t((c[3]*stencil+127)/255);
-                composite(dst,c,mode);
+                // Stencil opacity acts on the premultiplied layer. Delaying
+                // premultiplication until after the mask changes getPixel32.
+                composite(dst,c,mode,int(stencil)+1);
             }
         }
     }
@@ -852,10 +911,46 @@ Pixels flatten(const Surface& s,const std::vector<RtFilter>& filters={},bool pre
     // Alpha is destination-in. A transparent source texel clears the
     // destination, but a gap between two primitives leaves it unchanged.
     if constexpr (trackCoverage) {
-        if (preserveGaps) for (size_t i=0;i<touched.size();++i)
-            if (!touched[i]) r->rgba[4*i+3]=255;
+        if (preserveGaps) {
+            // Apply the group's alpha only to its covered samples. A gap
+            // is the identity mask even when the whole group is fading.
+            const int mul=int(std::clamp(opacity,0.,1.)*256);
+            for (size_t i=0;i<touched.size();++i) {
+                auto& a=r->rgba[4*i+3];
+                a=touched[i] ? uint8_t((a*mul)>>8) : 255;
+            }
+        }
     }
-    for (;next!=filters.end();++next) filterPixels(*r,*next);
+    for (;next!=filters.end();++next) {
+        // Display filters operate on successive padded surfaces. For a
+        // clamped convolution the border repeats the previous surface,
+        // not the transparent space reserved for the remaining filters.
+        if (next->type==RtFilter::Convolution && next->clamp && !sample) {
+            FilterMargins outer;
+            for (auto after=next+1;after!=filters.end();++after) outer.append(surfaceMargins(*after));
+            const auto pad=filterMargins(*next);
+            const int x0=outer.left+pad.left,x1=w-outer.right-pad.right;
+            const int y0=outer.top+pad.top,y1=h-outer.bottom-pad.bottom;
+            if (x1>x0 && y1>y0) {
+                auto at=[&](int x,int y){ return r->rgba.data()+4*(y*w+x); };
+                auto extend=[&]() {
+                    for (int j=y0;j<y1;++j) {
+                        for (int i=outer.left;i<x0;++i) std::memcpy(at(i,j),at(x0,j),4);
+                        for (int i=x1;i<w-outer.right;++i) std::memcpy(at(i,j),at(x1-1,j),4);
+                    }
+                    const size_t bytes=size_t(w-outer.left-outer.right)*4;
+                    for (int j=outer.top;j<y0;++j) std::memcpy(at(outer.left,j),at(outer.left,y0),bytes);
+                    for (int j=y1;j<h-outer.bottom;++j) std::memcpy(at(outer.left,j),at(outer.left,y1-1),bytes);
+                };
+                extend();
+                filterPixels(*r,*next);
+                // Do not sharpen against the transparent reserve of a later filter.
+                if (next+1!=filters.end()) extend();
+                continue;
+            }
+        }
+        filterPixels(*r,*next);
+    }
     return r;
 }
 uint64_t applyFilter(uint64_t self, int argc, uint64_t* a) {
@@ -864,8 +959,13 @@ uint64_t applyFilter(uint64_t self, int argc, uint64_t* a) {
     auto& surfaces = FlashApi::active->display().surfaces;
     auto dest = surfaces.find(self), src = surfaces.find(a[0]);
     if (dest == surfaces.end() || src == surfaces.end()) return invalidBitmap();
-    int x = coord(a[1],"x"), y = coord(a[1],"y"), w = coord(a[1],"width"), h = coord(a[1],"height");
-    int dx = coord(a[2],"x"), dy = coord(a[2],"y");
+    // Round the edges individually. Fractional origins affect the extent
+    // even when the width and height alone would round down.
+    auto pixels=[](double v) { return int(std::round(std::clamp(v,-65536.,65536.))); };
+    double sx=value(a[1],"x"),sy=value(a[1],"y");
+    int x=pixels(sx),y=pixels(sy);
+    int w=pixels(sx+value(a[1],"width"))-x,h=pixels(sy+value(a[1],"height"))-y;
+    int dx=pixels(value(a[2],"x")),dy=pixels(value(a[2],"y"));
     // BitmapText draws a supersampled TextField, then filters it in place.
     // Preserve subpixel coverage and the extra right/bottom padding.
     auto& layers = src->second.layers;
@@ -890,9 +990,13 @@ uint64_t applyFilter(uint64_t self, int argc, uint64_t* a) {
             }
         }
     }
-    if (w<=0 || h<=0) return as3rt_undefined();
     if (filter.type==RtFilter::Displacement) {
+        if (w<=0 || h<=0) return as3rt_undefined();
         displacementBounds(filter,int(src->second.width),int(src->second.height),x,y,w,h,dx,dy);
+        if (w<=0 || h<=0) return as3rt_undefined();
+    } else if (filter.inner) {
+        boundedFilterRegion(bitmapFilterMargins(filter),int(src->second.width),int(src->second.height),
+                            x,y,w,h,dx,dy);
         if (w<=0 || h<=0) return as3rt_undefined();
     }
     // Flash expands the source rectangle before sampling it. This includes
@@ -900,7 +1004,7 @@ uint64_t applyFilter(uint64_t self, int argc, uint64_t* a) {
     auto pad=filterMargins(filter);
     x-=pad.left; y-=pad.top; dx-=pad.left; dy-=pad.top;
     w+=pad.left+pad.right; h+=pad.top+pad.bottom;
-    if (dx>=dest->second.width || dy>=dest->second.height || dx+w<=0 || dy+h<=0)
+    if (w<=0 || h<=0 || dx>=dest->second.width || dy>=dest->second.height || dx+w<=0 || dy+h<=0)
         return as3rt_undefined();
     auto source=flatten(src->second);
     if (!source) return as3rt_undefined();
@@ -1054,6 +1158,21 @@ std::shared_ptr<const Raster> snapshot(const Surface& s) {
     if (!s.readCache) s.readCache=flatten(s);
     return s.readCache;
 }
+// A raw read of an opaque BitmapData must retain all four stored bytes.
+// Only materialize the opaque version when drawing or copying that source.
+// plainRaster bypasses readCache for raw reads, and writes invalidate it.
+std::shared_ptr<const Raster> visualSnapshot(const Surface& s) {
+    if (!s.transparent && s.rawAlpha && plainRaster(s)) {
+        if (!s.readCache) {
+            auto image=std::make_shared<Raster>(*s.layers.front().raster);
+            for (size_t i=3;i<image->rgba.size();i+=4) image->rgba[i]=255;
+            image->partialRow.clear();
+            s.readCache=std::move(image);
+        }
+        return s.readCache;
+    }
+    return snapshot(s);
+}
 Pixels writable(Surface& s,bool overwrite=false) {
     // A deferred compare result need not be materialized if every pixel
     // will be overwritten.
@@ -1124,7 +1243,7 @@ uint64_t copyPixels(uint64_t self,int argc,uint64_t* a) {
     }
     if (x1<=x0 || y1<=y0) return done;
     bool merge=(argc>5 && as3rt_to_bool(a[5])) || !dst.transparent;
-    if (!merge && mask==surfaces.end() && !sx && !sy && !dx && !dy &&
+    if (!merge && !src.rawAlpha && mask==surfaces.end() && !sx && !sy && !dx && !dy &&
         x1==src.width && y1==src.height && x1==dst.width && y1==dst.height) {
         if (out!=it) {
             dst.layers=src.layers;
@@ -1154,8 +1273,8 @@ uint64_t copyPixels(uint64_t self,int argc,uint64_t* a) {
     }
     // Take source and alpha snapshots before acquiring the writable buffer.
     // This covers both overlapping rects and destination-as-alpha cases.
-    auto source=snapshot(src);
-    auto matte=mask!=surfaces.end() ? snapshot(mask->second) : nullptr;
+    auto source=visualSnapshot(src);
+    auto matte=mask!=surfaces.end() ? visualSnapshot(mask->second) : nullptr;
     if (!source || (!matte && mask!=surfaces.end())) return done;
     auto result=writable(dst);
     if (!result) return done;
@@ -1441,6 +1560,38 @@ uint64_t changeRect(uint64_t self, int argc, uint64_t* a) {
 }
 } // namespace
 
+#include "flash_mask_overlap.inl"
+
+std::shared_ptr<const std::vector<uint8_t>> decodeSwfTexture(unsigned tag,
+    const std::vector<uint8_t>& bytes,unsigned width,unsigned height) {
+    if (!width || !height || size_t(width)*height>maxPixels) return {};
+    if (tag==6 || tag==21) {
+        auto image=decode({},&bytes);
+        if (!image || image->width!=width || image->height!=height) return {};
+        return {image,&image->rgba};
+    }
+    auto pixels=decodeEmbedded(tag,bytes,width,height);
+    if (pixels.size()!=size_t(width)*height*4) return {};
+    return std::make_shared<const std::vector<uint8_t>>(std::move(pixels));
+}
+
+std::shared_ptr<const Raster> decodeTimelineBitmap(const std::vector<uint8_t>& body,
+                                                     const RtBitmapRange& range,unsigned w,unsigned h) {
+    if (!w || !h || size_t(w)*h>maxPixels || range.offset>body.size() ||
+        range.length>body.size()-range.offset || range.length>(16u<<20)) return {};
+    const auto* start=body.data()+range.offset;
+    std::vector<uint8_t> bytes(start,start+range.length);
+    if (range.tag==6 || range.tag==21) {
+        auto p=decode({},&bytes);
+        return p && p->width==w && p->height==h ? p : nullptr;
+    }
+    auto result=std::make_shared<Raster>();
+    result->width=w;
+    result->height=h;
+    result->rgba=decodeEmbedded(range.tag,bytes,w,h);
+    return result->rgba.size()==size_t(w)*h*4 ? result : nullptr;
+}
+
 void attachBitmapSource(DlLeaf& leaf,const RtSwfTimeline& tl) {
     auto i=tl.embeddedBitmaps.find(leaf.charId);
     if (i==tl.embeddedBitmaps.end()) return;
@@ -1499,11 +1650,81 @@ std::shared_ptr<const Raster> symbolPixels(int movie,int symbol) {
 }
 
 std::shared_ptr<const Raster> bitmapSnapshot(DisplayList::Surface& surface) {
-    return snapshot(surface);
+    return visualSnapshot(surface);
 }
+struct DlNode::PlaneCache {
+    DisplayList::Surface source;
+    std::shared_ptr<const Raster> pixels;
+};
+
+bool composePlane(const DlNode& node,DisplayList::Surface& surface,DlLeaf& leaf,
+                  const PlaneProjection& camera,bool snapshotDraw) {
+    auto& cache=node.spatial->cache;
+    std::shared_ptr<const Raster> pixels;
+    if (cache && cache->source.width==surface.width && cache->source.height==surface.height &&
+        cache->source.layers.size()==surface.layers.size() &&
+        std::equal(cache->source.layers.begin(),cache->source.layers.end(),surface.layers.begin(),sameLayer)) {
+        pixels=cache->pixels;
+    } else {
+        pixels=bitmapSnapshot(surface);
+        if (!pixels) return false;
+        cache.reset();
+        if (surface.layers.size()<=32 && surface.width*surface.height<=256*1024)
+            cache=std::make_shared<DlNode::PlaneCache>(DlNode::PlaneCache{std::move(surface),pixels});
+    }
+    if (!snapshotDraw) {
+        leaf.raster=pixels;
+        leaf.imageWidth=float(pixels->width);
+        leaf.imageHeight=float(pixels->height);
+        leaf.projection=std::make_shared<PlaneProjection>(camera);
+        leaf.screenClip=true;
+        leaf.sampling=DlLeaf::Sampling::Linear;
+        return true;
+    }
+    // BitmapData.draw freezes its source. Resolve perspective here, so
+    // subsequent reads, filters and draws all see the same clipped pixels.
+    auto src=view(pixels);
+    if (!src.pixels) return false;
+    auto& m=leaf.world;
+    const auto mapping=camera.compose({m.a,m.b,m.c,m.d,m.tx,m.ty});
+    double l=1.e20,t=l,r=-l,b=r;
+    for (double sx:{0.,double(src.width)}) for (double sy:{0.,double(src.height)}) {
+        auto x=sx,y=sy;
+        if (mapping.depth(x,y)<=1e-7 || !mapping.project(x,y)) return false;
+        l=std::min(l,x); t=std::min(t,y); r=std::max(r,x); b=std::max(b,y);
+    }
+    if (leaf.hasScrollRect) {
+        l=std::max(l,leaf.srX); t=std::max(t,leaf.srY);
+        r=std::min(r,leaf.srX+leaf.srW); b=std::min(b,leaf.srY+leaf.srH);
+    }
+    if (r<=l || b<=t) return true;
+    l=std::floor(l); t=std::floor(t);
+    const double w=std::ceil(r)-l,h=std::ceil(b)-t;
+    if (!(w>0 && h>0 && w<=4096 && h<=4096 && w*h<=1024*1024)) return false;
+    auto result=std::make_shared<Raster>();
+    result->width=unsigned(w);
+    result->height=unsigned(h);
+    result->rgba.resize(result->width*result->height*4);
+    for (unsigned j=0;j<result->height;++j) for (unsigned i=0;i<result->width;++i) {
+        double x=l+i+.5,y=t+j+.5;
+        if (!mapping.unproject(x,y) || !(x>=0 && x<src.width && y>=0 && y<src.height)) continue;
+        sampleRgba(src,float(x/src.width),float(y/src.height),true,1,
+                   result->rgba.data()+4*(j*result->width+i));
+    }
+    leaf.raster=result;
+    leaf.world=Movement{1,0,0,1,float(l),float(t)};
+    leaf.imageWidth=float(w); leaf.imageHeight=float(h);
+    leaf.sampling=DlLeaf::Sampling::Point;
+    return true;
+}
+
 std::shared_ptr<const Raster> isolatedBitmap(const DisplayList::Surface& s, bool group) {
     if (s.layers.empty()) return {};
-    bool needed=group && s.layers.size()>1;
+    if (s.rawAlpha && !s.transparent && plainRaster(s)) return visualSnapshot(s);
+    // A lone offset layer still has an interior boundary in the original
+    // bitmap. Resolve it before minification, as with multiple layers.
+    bool needed=group && (s.layers.size()>1 || ((s.layers.front().world.tx || s.layers.front().world.ty) &&
+        s.width*s.height<=1024*1024));
     for (const auto& leaf:s.layers) {
         // Keep the GPU mask sampler for unsupported CPU mask shapes.
         if (leaf.shapeMask || leaf.maskSymbol) return {};
@@ -1518,11 +1739,14 @@ static void prepareFilterLayer(DlLeaf& layer,bool stagePixels);
 // coordinates. No blend is applied to an overlap until it has been drawn.
 static bool outsideViewport(float l,float t,float r,float b) {
     // Keep one stage pixel for subpixel alignment and the bilinear fringe.
-    return l>801 || t>601 || r<-1 || b<-1;
+    // Offscreen group culling must conservatively cover the native arena
+    // as well as the narrower 800-wide Flash document.
+    return l>1401 || t>601 || r<-135 || b<-1;
 }
 
 static bool groupLayers(std::vector<DlLeaf>& layers,size_t first,int mode,
-                        const Surface* dst,const DlNode* node,double opacity,bool viewport=false) {
+                        const Surface* dst,const DlNode* node,double opacity,bool viewport=false,
+                        bool requireSurface=false) {
     if (first>=layers.size()) return true;
     const bool cached=node && node->cacheRequested;
     if (first+1==layers.size() && !(cached && layers[first].blendMode!=Normal)) {
@@ -1530,7 +1754,7 @@ static bool groupLayers(std::vector<DlLeaf>& layers,size_t first,int mode,
         layers[first].alpha*=opacity;
         return true;
     }
-    if (cached && mode==Normal && std::all_of(layers.begin()+first,layers.end(),
+    if (!requireSurface && cached && mode==Normal && std::all_of(layers.begin()+first,layers.end(),
             [](const auto& layer){return layer.blendMode==Normal;})) return true;
     float left=INFINITY,top=INFINITY,right=-INFINITY,bottom=-INFINITY;
     bool coverage=mode==Alpha;
@@ -1597,7 +1821,21 @@ static bool groupLayers(std::vector<DlLeaf>& layers,size_t first,int mode,
     }
     // A cache is initially transparent; a non-cached layer establishes
     // the background on the first touch (important for erase/alpha).
-    auto image=coverage && !cached ? flatten<false,true>(source,{},mode==Alpha) : flatten(source);
+    LoadProfile groupCost;
+    auto image=coverage && !cached ? flatten<false,true>(source,{},mode==Alpha,opacity) : flatten(source);
+    if (const auto ms=groupCost.lap();ms>1.0) {
+        std::printf("[layer-compose] movie=%d symbol=%d frame=%d mode=%d opacity=%.2f cached=%d "
+                    "window=%d bounds=%.0f,%.0f,%.0fx%.0f n=%zu ms=%.3f children=",
+                    node?node->movieId:-1,node?node->symbol:0,node?node->currentFrame:0,
+                    mode,opacity,int(cached),int(viewport),left,top,source.width,source.height,
+                    source.layers.size(),ms);
+        for (size_t i=0;i<std::min<size_t>(source.layers.size(),16);++i) {
+            const auto& lf=source.layers[i];
+            std::printf(" %d/%d.%d%c%c",lf.movieId,lf.charId,lf.blendMode,
+                        lf.hasScrollRect?'c':'-',lf.raster?'r':lf.image?'i':'s');
+        }
+        std::printf("\n");
+    }
     if (!image) return false;
     DlLeaf group;
     group.raster=std::move(image);
@@ -1606,7 +1844,7 @@ static bool groupLayers(std::vector<DlLeaf>& layers,size_t first,int mode,
     group.world=Movement::translate(left,top);
     group.sampling=DlLeaf::Sampling::Point;
     group.blendMode=mode;
-    group.alpha=opacity;
+    group.alpha=mode==Alpha && !cached ? 1. : opacity;
     if (node) {
         group.owner=node->atom;
         group.name=node->name;
@@ -1618,6 +1856,16 @@ static bool groupLayers(std::vector<DlLeaf>& layers,size_t first,int mode,
 }
 bool groupBitmapDraw(DisplayList::Surface& dst,size_t first,int mode) {
     return groupLayers(dst.layers,first,mode,&dst,nullptr,1);
+}
+void compositeMaskInput(const DlNode& node,std::vector<DlLeaf>& leaves,size_t first) {
+    // A cacheAsBitmap alpha mask multiplies the combined color once. Per-leaf
+    // masking would let the bottom child bleed through the overlapping one.
+    // The caller applies this mask even if a GPU-only child or size limit
+    // prevents flattening. Preserve any independent descendant stencils.
+    if (leaves.size()<=first+1) return;
+    for (size_t i=first;i<leaves.size();++i)
+        if (leaves[i].shapeMask==node.maskAtom) leaves[i].shapeMask=0;
+    groupLayers(leaves,first,Normal,nullptr,&node,1.,false,true);
 }
 void compositeContainer(const DlNode& node,std::vector<DlLeaf>& leaves,size_t first,
                         int mode,double alpha,bool viewport) {
@@ -1636,9 +1884,26 @@ struct DisplayFilters {
     std::vector<RtFilter> filters;
     std::shared_ptr<const RtColorMatrix> singleMatrix;
     FilterMargins pad;
+    FilterMargins colorEdge;
     Surface snapshot;
     std::shared_ptr<const Raster> result;
+    void updateColorEdge() {
+        if (filters.size()!=1) return;
+        const auto& f=filters.front();
+        if (f.displacement && f.displacement->mode==DisplacementMap::Color && f.alpha>0)
+            colorEdge=displacementMargins(f);
+    }
 };
+
+void includeFilterMargins(const DlNode& node,RtBounds& bounds) {
+    if (!node.filters || !bounds.valid) return;
+    auto m=node.filters->pad;
+    m.append(node.filters->colorEdge);
+    bounds.xmin-=m.left;
+    bounds.xmax+=m.right;
+    bounds.ymin-=m.top;
+    bounds.ymax+=m.bottom;
+}
 
 void filterReferences(const DlNode& node,std::vector<uint64_t>& edges) {
     for (const auto& f:node.filters->filters)
@@ -1674,10 +1939,11 @@ static void assignFilters(DlNode& n,std::vector<RtFilter> values) {
     n.filters=std::make_shared<DisplayFilters>();
     auto& chain=*n.filters;
     chain.filters=std::move(values);
+    chain.updateColorEdge();
     for (const auto& filter:chain.filters) {
         if (!n.filterSummary.empty()) n.filterSummary+="+";
         n.filterSummary+=filterShortName(filter.type);
-        chain.pad.append(filterMargins(filter));
+        chain.pad.append(surfaceMargins(filter));
     }
     if (n.filterCount==1 && chain.filters.front().type==RtFilter::ColorMatrix)
         chain.singleMatrix=std::make_shared<RtColorMatrix>(chain.filters.front().matrix);
@@ -1733,6 +1999,29 @@ static void prepareFilterLayer(DlLeaf& layer, bool stagePixels) {
     }
 }
 
+// DisplayObject.filters in COLOR mode also paints the sampling margins.
+// The displacement map is still relative to the original image. Padding
+// the input would shift the map and lose its transparent interior pixels.
+static Pixels displaceDisplay(const Surface& surface,const RtFilter& f,int x,int y) {
+    auto source=flatten(surface);
+    if (!source) return {};
+    int w=int(source->width),h=int(source->height);
+    auto result=allocate(w+2*x,h+2*y);
+    if (!result) return {};
+    uint8_t tint[4];
+    put(tint,(f.rgb&0xffffff) | (uint32_t(std::clamp(f.alpha,0.f,1.f)*255)<<24));
+    for (int row=0;row<h+2*y;++row) {
+        auto out=result->rgba.data()+size_t(row)*result->width*4;
+        const bool inside=row>=y && row<y+h;
+        if (inside)
+            std::memcpy(out+4*x,source->rgba.data()+size_t(row-y)*w*4,size_t(w)*4);
+        for (int i=0;i<(inside ? x : w+2*x);++i) std::memcpy(out+4*i,tint,4);
+        if (inside && x) std::memcpy(out+4*(w+x),out,size_t(x)*4);
+    }
+    displaceRegion(*result,*source,-x,-y,f);
+    return result;
+}
+
 void renderDisplayFilters(const DlNode& n, RtBounds b, const Movement& world, double alpha,
                           const RtBounds& clip, std::vector<DlLeaf>& leaves, size_t first,bool allowMatrix,bool viewport) {
     auto& cache = *n.filters;
@@ -1765,6 +2054,26 @@ void renderDisplayFilters(const DlNode& n, RtBounds b, const Movement& world, do
             pixels.ymin=std::min(pixels.ymin,v); pixels.ymax=std::max(pixels.ymax,v);
         }
     }
+    // Logical DisplayObject bounds omit the filters of its descendants.
+    // Their already composited rasters carry the actual extents in stage
+    // pixels, including directional offsets under a mirrored parent.
+    // Expand only the paint surface, never getBounds or hit geometry.
+    for (size_t i=first;i<leaves.size();++i) {
+        const auto& leaf=leaves[i];
+        if (!leaf.raster || leaf.projection) continue;
+        auto [x0,x1,y0,y1]=layerBounds(leaf,{0,0,leaf.imageWidth,leaf.imageHeight,true});
+        if (!(x1>x0 && y1>y0) || !std::isfinite(x0+x1+y0+y1)) continue;
+        pixels.xmin=std::min(pixels.xmin,x0-placement.tx);
+        pixels.xmax=std::max(pixels.xmax,x1-placement.tx);
+        pixels.ymin=std::min(pixels.ymin,y0-placement.ty);
+        pixels.ymax=std::max(pixels.ymax,y1-placement.ty);
+    }
+    for (auto& f:cache.filters) {
+        if (f.displacement && refreshDisplacement(f)) {
+            cache.result.reset();
+            cache.updateColorEdge();
+        }
+    }
     auto padded=[&](RtBounds r) {
         r.xmin=std::floor(r.xmin)-cache.pad.left; r.ymin=std::floor(r.ymin)-cache.pad.top;
         r.xmax=std::ceil(r.xmax)+cache.pad.right; r.ymax=std::ceil(r.ymax)+cache.pad.bottom;
@@ -1780,8 +2089,9 @@ void renderDisplayFilters(const DlNode& n, RtBounds b, const Movement& world, do
     if (stagePixels) {
         // Use the padded result, never the source bounds: glow, shadows and
         // displacement may still contribute at the edges of the stage.
-        if (viewport && outsideViewport(pixels.xmin+placement.tx,pixels.ymin+placement.ty,
-                                        pixels.xmax+placement.tx,pixels.ymax+placement.ty) &&
+        const auto& edge=cache.colorEdge;
+        if (viewport && outsideViewport(pixels.xmin+placement.tx-edge.left,pixels.ymin+placement.ty-edge.top,
+                                        pixels.xmax+placement.tx+edge.right,pixels.ymax+placement.ty+edge.bottom) &&
             std::none_of(leaves.begin()+first,leaves.end(),[](const auto& l) {
                 return l.projection || l.shapeMask || l.maskSymbol;
             })) {
@@ -1820,8 +2130,6 @@ void renderDisplayFilters(const DlNode& n, RtBounds b, const Movement& world, do
         }
         surface.layers.push_back(std::move(layer));
     }
-    for (auto& f:cache.filters)
-        if (f.displacement && refreshDisplacement(f)) cache.result.reset();
     auto matches=[&](const DisplayFilters& other) {
         const auto& prior=other.snapshot;
         return other.result && prior.width==surface.width && prior.height==surface.height &&
@@ -1862,6 +2170,9 @@ void renderDisplayFilters(const DlNode& n, RtBounds b, const Movement& world, do
             for (size_t i=replaceAt;i>0;--i) group[i]=std::move(group[i-1]);
             group[0]=n.filters;
         }
+        int x=cache.colorEdge.left,y=cache.colorEdge.top;
+        if (!pixels && (x || y) && fits({b.xmin-x,b.ymin-y,b.xmax+x,b.ymax+y,true}))
+            pixels=displaceDisplay(surface,cache.filters.front(),x,y);
         if (!pixels) pixels=flatten(surface,cache.filters);
         if (auto ms=timing.lap();ms>1.)
             printf("[filter] movie=%d symbol=%d frame=%d filters=%zu layers=%zu flatten=%.2f ms "
@@ -1881,6 +2192,11 @@ void renderDisplayFilters(const DlNode& n, RtBounds b, const Movement& world, do
     output.blendMode = n.blendMode;
     output.hasScrollRect = clip.valid;
     output.srX = clip.xmin; output.srY = clip.ymin; output.srW = clip.width(); output.srH = clip.height();
+    if (cache.colorEdge.left || cache.colorEdge.top) {
+        float x=(float(cache.result->width)-b.width())*.5f;
+        float y=(float(cache.result->height)-b.height())*.5f;
+        b.xmin-=x; b.ymin-=y; b.xmax+=x; b.ymax+=y;
+    }
     placeRaster(output,b,cache.result);
     leaves.resize(first);
     leaves.push_back(std::move(output));

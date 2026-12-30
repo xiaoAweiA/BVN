@@ -384,6 +384,7 @@ def _build_blocks(blocks, sha, swf_path, out_dir, name, verbose, *,
         abc = parse_abc(block)
         mc = cg.MethodCompiler(abc, rt, abc_index, mod, prefix=prefix,
                                method_base=method_base, class_base=class_base)
+        mc.block_index = block_index
         mc.cstr_cache = strings
         if os.environ.get("BVN_AOT_LINK", "1") != "0":
             mc.lexicals = Lexicals(abc, mc._member_names)

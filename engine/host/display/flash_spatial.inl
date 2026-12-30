@@ -86,13 +86,13 @@ void flashUpdateAttachedMatrix3D(Atom matrix,const SpatialMatrix& m) {
     n->skew=0;
 }
 
-bool flashProjection(const DlNode& leaf,PlaneProjection& out,double z,const DlNode* origin) {
+bool flashProjection(const DlNode& leaf,PlaneProjection& out,double z,const DlNode* origin,bool renderPlane) {
     if (!spatialAncestor(&leaf,origin)) return false;
     const DlNode::Lens* lens=nullptr;
     SpatialMatrix total{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,z,1};
     for (const auto* n=&leaf;n;n=nodeOf(n->parentAtom)) {
         if (n->lens && !lens) lens=n->lens.get();
-        if (n->scrollApplied) {
+        if (n->scrollApplied && !(renderPlane && n==&leaf)) {
             total[12]+=n->viewport.dx/20.;
             total[13]+=n->viewport.dy/20.;
         }

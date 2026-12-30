@@ -35,6 +35,7 @@
 #include <algorithm>
 
 #include "bvn/as3rt.hpp"
+#include "bvn/domain_memory.hpp"
 #include "bvn/as3_unicode.hpp"
 #include "as3_math.hpp"
 #include "bvn/as3_reflection.hpp"
@@ -61,7 +62,12 @@ inline uint64_t from_double(double d) { return as3rt_double(d); }
 inline double to_double_bits(uint64_t v) { double d; memcpy(&d, &v, 8); return d; }
 
 // ---- ApplicationDomain：独立全局对象与类表；可委托父域查找 ----
+static DomainBytes domainBytes = nullptr;
 struct Domain {
+    uint64_t memory = 0;
+    std::vector<uint8_t> scratch;
+    // The same local class name may occur in several DoABC scripts.
+    std::unordered_map<uint64_t,std::vector<std::string>> scriptClasses;
     int id = 0;
     int parent = -1;
     bool builtinsCopied = false;
@@ -583,6 +589,7 @@ struct Runtime {
     HandleTable<Func,8> funcs;
     uint64_t activeAot=0;
     bool legacyAir=true;
+    int airMajor=0;
     struct FrameInfo {
         int swfVersion=0;
         std::string name;
@@ -1716,8 +1723,8 @@ struct Runtime {
         static const char* builtins[] = {
             "Object","Class","Global","String","Number","int","uint","Boolean","Array","Function",
             "Error","TypeError","RangeError","ReferenceError","SyntaxError","URIError","EvalError",
-            "DefinitionError","ArgumentError","VerifyError","SecurityError","IOError","EOFError","MemoryError","Vector","RegExp","Date","Math","JSON","XML","XMLList",
-            "Namespace","QName","Proxy","Endian","IDataInput","IDataOutput","IBitmapDrawable","Accessibility","AccessibilityProperties","AccessibilityImplementation","Dictionary","ObjectEncoding","ByteArray","BitmapData","Bitmap","DisplayObject",
+            "DefinitionError","ArgumentError","VerifyError","SecurityError","IOError","EOFError","MemoryError","IllegalOperationError","InvalidSWFError","ScriptTimeoutError","StackOverflowError","Vector","RegExp","Date","Math","JSON","XML","XMLList",
+            "Namespace","QName","Proxy","Endian","IDataInput","IDataOutput","IBitmapDrawable","Accessibility","AccessibilityProperties","AccessibilityImplementation","Dictionary","ObjectEncoding","SharedObject","ByteArray","BitmapData","Bitmap","DisplayObject",
             "DisplayObjectContainer","InteractiveObject","Sprite","MovieClip","Scene","FrameLabel","Shape","MorphShape","TextField","StaticText","SimpleButton","Stage",
             "Loader","LoaderInfo","LoaderContext","ApplicationDomain","SecurityDomain","EventDispatcher",
             "Event","IEventDispatcher","MouseEvent","KeyboardEvent","Timer","TimerEvent","Sound","SoundChannel","Graphics",
@@ -1801,6 +1808,24 @@ struct Runtime {
             // 裸名（无包前缀）：只在当前域链中做唯一尾名匹配（仅当域内所有带包类的尾名唯一时回退），
             // 同名多包共存时返回 0（歧义），避免任意命中串域。
             for (int guard = 0, dd = origD; guard < 32 && dd >= 0 && dd < (int)domains.size(); guard++) {
+                // The current script owns its private class declarations.
+                // Prefer those over unrelated, same-named sibling scripts.
+                const auto& domain=domains[dd];
+                if (activeAot && dd==origD) {
+                    auto own=domain.scriptClasses.find(activeAot);
+                    if (own!=domain.scriptClasses.end()) {
+                        uint64_t local=0;
+                        for (const auto& q:own->second) {
+                            auto pos=q.find_last_of(".:/");
+                            if (pos==std::string::npos || q.compare(pos+1,std::string::npos,key)) continue;
+                            auto it=domain.classes.find(q);
+                            if (it==domain.classes.end()) continue;
+                            if (local && local!=it->second) return 0;
+                            local=it->second;
+                        }
+                        if (local) return local;
+                    }
+                }
                 // Two QName aliases of the same class are one definition.
                 // Different class objects sharing a short name remain ambiguous.
                 uint64_t hit = 0;
@@ -2455,6 +2480,20 @@ struct Runtime {
     // decide whether the trait exists or cache a value across reads.
     std::unordered_set<std::string> qualifiedNames;
     const char* selectMember(uint64_t obj,const char* name) {
+        // Interface-qualified calls on an implementing receiver dispatch
+        // to its public trait, including properties backed by the host.
+        if (name && *name && tag_of(obj)==7 && *name!=31) {
+            auto sep=strrchr(name,':');
+            if (sep && sep>name && sep[1] && !objects[payload(obj)].count(name)) {
+                auto type=findClass(std::string(name,sep));
+                auto info=type ? atomMeta(type) : nullptr;
+                if (info && (info->instanceFlags & 4)) {
+                    auto cls=objClassAtom[payload(obj)];
+                    for (int depth=0; cls && depth<32; ++depth,cls=superAtomOf(cls))
+                        if (implementsInterface(cls,type)) return sep+1;
+                }
+            }
+        }
         if (!name || name[0]!='\x1f' || name[1]!='M') return name;
         auto qualified=name+2;
         auto field=strrchr(qualified,'\x1f');
@@ -2708,6 +2747,17 @@ struct Runtime {
                     return holder ? obj : value;
                 if (hasThrown) return pack(5,0);
             }
+            // Lexically inherited class methods are looked up after
+            // the current class, before moving to the outer global.
+            if (!dynamic && tag_of(obj)==10 && selected) {
+                auto base=superAtomOf(obj);
+                for (int depth=0; tag_of(base)==10 && depth<32; ++depth,base=superAtomOf(base)) {
+                    const auto names=staticBindings.find(payload(base));
+                    if (names!=staticBindings.end() && names->second.count(selected) &&
+                        methods[payload(base)].count(selected))
+                        return holder ? base : readChain(base,selected);
+                }
+            }
         }
         LookupProfile::mark(4,name);
         if (holder) {
@@ -2882,8 +2932,20 @@ struct Runtime {
         uint64_t getter=0,setter=0,method=0;
         bool present() const { return slot>=0 || method || getter || setter; }
     };
+    const char* lateNames=nullptr;
+    uint64_t lateCaller=0;
     bool lexicalAccess(const std::string& ns,int domain) {
         if (!activeAot || ns.empty() || (ns[0]==5 && domain!=curDomain())) return false;
+        if (lateNames && activeAot==lateCaller) {
+            for (const char* p=lateNames; *p; ) {
+                const char* end=strchr(p,'\x1e');
+                size_t n=end?size_t(end-p):strlen(p);
+                if (ns.size()==n && !memcmp(ns.data(),p,n)) return true;
+                if (!end) break;
+                p=end+1;
+            }
+            return false;
+        }
         auto scope=methodScopes.find(activeAot);
         if (scope==methodScopes.end()) return false;
         const auto& allowed=*scope->second;
@@ -2960,6 +3022,8 @@ struct Runtime {
         auto t=resolveTraits(h);
         if (!t || t->instanceFlags<0) return false;
         auto fail=[&](const char* message) {
+            if (traceMisses) fprintf(stderr,"[member] owner=%s field=%s kind=%s scope=%s\n",
+                        objClass[h].c_str(),name.c_str(),writing?"write":"read",lateNames?lateNames:"-");
             as3rt_raise_error("ReferenceError",std::string(message)+name+".");
             return true;
         };
@@ -3065,9 +3129,31 @@ struct Runtime {
         if (it!=scriptFields.end() && it->second.erase(name) && it->second.empty())
             scriptFields.erase(it);
     }
+    // initproperty may initialize a const only in its declaring initializer.
+    // A late-bound name and a literal name must use the same slot and coercion.
+    bool initializeConstant(uint64_t obj,const std::string& name,uint64_t value) {
+        if (!activeAot || tag_of(obj)!=7) return false;
+        auto h=payload(obj);
+        auto cls=objClassAtom[h];
+        auto traits=cls ? resolveTraits(h) : nullptr;
+        if (!traits || !traits->constants.count(name)) return false;
+        auto slot=traits->slots.find(name);
+        if (slot==traits->slots.end() || slot->second<0) return false;
+        for (int depth=0;cls && depth<64;++depth,cls=superAtomOf(cls)) {
+            auto meta=atomMeta(cls);
+            if (!meta || std::find(meta->constants.begin(),meta->constants.end(),name)==meta->constants.end()) continue;
+            auto ctor=objects[payload(cls)].find("ctor");
+            if (ctor==objects[payload(cls)].end() || tag_of(ctor->second)!=8 ||
+                funcs[payload(ctor->second)].aotAddr!=activeAot) return false;
+            storeSlot(h,slot->second,value,true);
+            return true;
+        }
+        return false;
+    }
     void writeSite(uint64_t obj,const char* name,uint64_t value,bool assignment=false) {
         name=selectMember(obj,name);
         if (hasThrown || (assignment && rejectGlobalAssignment(obj,name)) || rejectClassWrite(obj,name)) return;
+        if (!assignment && name && initializeConstant(obj,name,value)) return;
         auto op=accessFor(obj,name);
         if (op) {
             auto h=payload(obj);
@@ -4658,9 +4744,9 @@ struct Runtime {
             "Object", "Class", "Global", "String", "Number", "int", "uint", "Boolean",
             "Array", "Function", "Error", "TypeError", "RangeError", "ReferenceError",
             "SyntaxError", "URIError", "EvalError", "DefinitionError", "ArgumentError", "VerifyError",
-            "SecurityError", "IOError", "EOFError", "MemoryError", "IEventDispatcher",
+            "SecurityError", "IOError", "EOFError", "MemoryError", "IllegalOperationError", "InvalidSWFError", "ScriptTimeoutError", "StackOverflowError", "IEventDispatcher",
             "Vector", "RegExp", "Date", "Math", "JSON", "XML", "XMLList", "Namespace",
-            "QName", "Proxy", "Endian", "IDataInput", "IDataOutput", "IBitmapDrawable", "Accessibility", "AccessibilityProperties", "AccessibilityImplementation", "Dictionary", "ObjectEncoding", "ByteArray", "BitmapData", "Bitmap", "DisplayObject",
+            "QName", "Proxy", "Endian", "IDataInput", "IDataOutput", "IBitmapDrawable", "Accessibility", "AccessibilityProperties", "AccessibilityImplementation", "Dictionary", "ObjectEncoding", "SharedObject", "ByteArray", "BitmapData", "Bitmap", "DisplayObject",
             "DisplayObjectContainer", "InteractiveObject", "Sprite", "MovieClip", "Scene", "FrameLabel", "Shape", "MorphShape", "TextField", "StaticText",
             "SimpleButton", "Stage", "Loader", "LoaderInfo", "LoaderContext",
             "ApplicationDomain", "SecurityDomain", "EventDispatcher", "Event",
@@ -4731,6 +4817,11 @@ struct Runtime {
         setSuper("EvalError", "Error");
         setSuper("DefinitionError", "Error");
         setSuper("SecurityError", "Error");
+        setSuper("SharedObject", "EventDispatcher");
+        setSuper("IllegalOperationError", "Error");
+        setSuper("InvalidSWFError", "Error");
+        setSuper("ScriptTimeoutError", "Error");
+        setSuper("StackOverflowError", "Error");
         setSuper("IOError", "Error");
         setSuper("EOFError", "IOError");
         setSuper("MemoryError", "Error");
@@ -4910,6 +5001,7 @@ struct Runtime {
             {"flash.accessibility.AccessibilityProperties", "AccessibilityProperties"},
             {"flash.accessibility.AccessibilityImplementation", "AccessibilityImplementation"},
             {"flash.net.ObjectEncoding", "ObjectEncoding"},
+            {"flash.net.SharedObject", "SharedObject"},
             {"flash.utils.ByteArray", "ByteArray"},
             {"flash.utils.Dictionary", "Dictionary"},
             {"flash.utils.Timer", "Timer"},
@@ -4922,6 +5014,10 @@ struct Runtime {
             {"flash.filters.BitmapFilter", "BitmapFilter"},
             {"flash.net.URLRequest", "URLRequest"},
             {"flash.net.URLLoader", "URLLoader"},
+            {"flash.errors.IllegalOperationError", "IllegalOperationError"},
+            {"flash.errors.InvalidSWFError", "InvalidSWFError"},
+            {"flash.errors.ScriptTimeoutError", "ScriptTimeoutError"},
+            {"flash.errors.StackOverflowError", "StackOverflowError"},
             {"flash.errors.IOError", "IOError"},
             {"flash.errors.EOFError", "EOFError"},
             {"flash.errors.MemoryError", "MemoryError"},
@@ -5135,7 +5231,7 @@ void bvnrt_set_property(uint64_t obj,const char* name,uint64_t v) {
 void bvnrt_assign_property(uint64_t obj,const char* name,uint64_t v) {
     if (!RT().invalidReceiver(obj,name)) RT().writeSite(obj,name,v,true);
 }
-void bvnrt_set_property_dyn(uint64_t obj, uint64_t key, uint64_t v) {
+static void rtWriteDynamic(uint64_t obj,uint64_t key,uint64_t v,bool assignment) {
     if (RT().invalidReceiver(obj)) return;
     if (tag_of(key)==7 && !rtIsDictionary(obj)) {
         key=RT().scriptStringAtom(key);
@@ -5171,8 +5267,15 @@ void bvnrt_set_property_dyn(uint64_t obj, uint64_t key, uint64_t v) {
     auto& rt=RT();
     rt.withPropertyName(key,[&](const std::string& name) {
         if (rt.rejectGlobalAssignment(obj,name.c_str())) return;
+        if (!assignment && rt.initializeConstant(obj,name,v)) return;
         if (!rt.publicProperty(obj,name,v,true)) rt.setProperty(obj,name,v,true);
     });
+}
+void bvnrt_set_property_dyn(uint64_t obj,uint64_t key,uint64_t value) {
+    rtWriteDynamic(obj,key,value,false);
+}
+void bvnrt_assign_property_dyn(uint64_t obj,uint64_t key,uint64_t value) {
+    rtWriteDynamic(obj,key,value,true);
 }
 uint64_t bvnrt_get_descendants(uint64_t,uint64_t,uint64_t,int32_t);
 uint64_t bvnrt_get_property(uint64_t obj, const char* name) {
@@ -5888,6 +5991,7 @@ uint64_t bvnrt_get_property_dxns(uint64_t obj,const char* name,uint64_t key,uint
     return name ? RT().readChain(obj,name) : bvnrt_get_property_dyn(obj,key);
 }
 #include "as3rt_xml.inl"
+#include "as3rt_memory.inl"
 
 uint64_t bvnrt_check_filter(uint64_t value) {
     if (RT().invalidReceiver(value)) return pack(5,0); // #1009 / #1010
@@ -6003,8 +6107,13 @@ static uint64_t rtReadSuper(uint64_t obj,const std::string& key,const Runtime::P
         as3rt_raise_error("ReferenceError","Error #1077: Illegal read of write-only property "+key+".");
         return pack(5,0);
     }
-    // The native display field table lives on the object rather than on
-    // a class atom. Keep the host fallback for those built-in properties.
+    // Native display fields live on each receiver. A virtual property
+    // lookup here would call the overriding getter again (super.stage).
+    if (tag_of(obj)==7) {
+        auto binding=RT().native[payload(obj)];
+        uint64_t value=as3rt_undefined();
+        if (binding.read(key,value)) return value;
+    }
     return RT().getProperty(obj,key);
 }
 uint64_t bvnrt_call_super(uint64_t obj, const char* declCls, const char* name, int32_t argc, uint64_t* argv) {
@@ -6031,7 +6140,13 @@ void bvnrt_set_super(uint64_t obj, const char* declCls, const char* name, uint64
     else if (member.method)
         as3rt_raise_error("ReferenceError","Error #1037: Cannot assign to a method "+key+".");
     else if (member.slot>=0) bvnrt_set_slot(obj,member.slot,val);
-    else RT().setProperty(obj,key,val);
+    else {
+        if (tag_of(obj)==7) {
+            auto binding=RT().native[payload(obj)];
+            if (binding.fn && binding.fn(binding.context,key,val,true)) return;
+        }
+        RT().setProperty(obj,key,val);
+    }
 }
 uint64_t bvnrt_get_super_dyn(uint64_t obj,const char* cls,uint64_t key) {
     const auto name=RT().scriptString(key);
@@ -6062,6 +6177,21 @@ uint64_t bvnrt_del_property(uint64_t obj, const char* name) {
     if (rtIsDictionary(obj)) RT().eraseDictionary(payload(obj),Runtime::dictionaryField(name?name:""));
     else if (tag_of(obj)==7) return RT().deleteInstanceField(obj,name?name:"");
     return pack(3, 1);
+}
+struct LateScopeGuard {
+    const char* previous=RT().lateNames;
+    uint64_t caller=RT().lateCaller;
+    explicit LateScopeGuard(const char* names) { RT().lateNames=names; RT().lateCaller=RT().activeAot; }
+    ~LateScopeGuard() { RT().lateNames=previous; RT().lateCaller=caller; }
+};
+uint64_t bvnrt_get_scoped(uint64_t obj,uint64_t key,const char* names) {
+    LateScopeGuard guard(names);
+    return bvnrt_get_property_dyn(obj,key);
+}
+void bvnrt_set_scoped(uint64_t obj,uint64_t key,uint64_t value,const char* names,int32_t init) {
+    LateScopeGuard guard(names);
+    if (init) bvnrt_set_property_dyn(obj,key,value);
+    else bvnrt_assign_property_dyn(obj,key,value);
 }
 uint64_t bvnrt_del_property_dyn(uint64_t obj, uint64_t key) {
     if (RT().invalidReceiver(obj)) return pack(5,0);
@@ -6137,16 +6267,16 @@ uint64_t bvnrt_op_in_integer(uint64_t key,uint64_t obj) {
 uint64_t bvnrt_throw(uint64_t v) { RT().thrownValue = v; RT().hasThrown = true; return v; }
 
 uint64_t bvnrt_hasnext(uint64_t obj, uint64_t idxAtom) {
-    int i = (int)RT().asNumber(idxAtom);
-    if (tag_of(obj)==9) {
-        return pack(3,i>=0 && RT().nextArrayIndex(payload(obj),size_t(i))!=0);
-    }
+    // hasnext returns the next enumeration index. Only hasnext2 is Boolean.
+    auto& rt=RT();
+    int i=int32_t(rt.scriptInt(idxAtom));
+    if (rt.hasThrown || i<0) return bvnrt_push_int(0);
+    if (tag_of(obj)==9) return bvnrt_push_int(int32_t(rt.nextArrayIndex(payload(obj),size_t(i))));
     if (rtIsDictionary(obj)) {
-        auto it=RT().dictionaryKeys.find(payload(obj));
-        if (it!=RT().dictionaryKeys.end()) return pack(3,it->second.next(size_t(i))!=0);
+        auto it=rt.dictionaryKeys.find(payload(obj));
+        if (it!=rt.dictionaryKeys.end()) return bvnrt_push_int(int32_t(it->second.next(size_t(i))));
     }
-    auto keys = RT().iterKeysOf(obj);
-    return pack(3, (i >= 0 && (size_t)i < keys.size()) ? 1 : 0);
+    return bvnrt_push_int(size_t(i)<rt.iterKeysOf(obj).size() ? int32_t(uint32_t(i)+1) : 0);
 }
 
 } // extern "C"
@@ -6180,6 +6310,8 @@ void Runtime::initExports() {
     rtSymbols[#fn]=(uint64_t)(uintptr_t)(profile?&ProfiledImport<&fn>::invoke:(address)); } while (false)
 #define REG(fn) REGISTER_IMPORT(fn,&ProfiledImport<&fn>::barrier)
 #define READ(fn) REGISTER_IMPORT(fn,&fn)
+    REG(bvnrt_memory_op); REG(bvnrt_extended_conversion); REG(bvnrt_float4);
+    REG(bvnrt_call_static); READ(bvnrt_outer_scope);
     READ(bvnrt_push_int); READ(bvnrt_push_uint); READ(bvnrt_push_double); READ(bvnrt_push_string); READ(bvnrt_push_string_bytes);
     READ(bvnrt_push_true); READ(bvnrt_push_false); READ(bvnrt_push_null); READ(bvnrt_push_undefined); READ(bvnrt_push_nan);
     READ(bvnrt_to_bool); READ(bvnrt_to_int); READ(bvnrt_to_i32); READ(bvnrt_to_number);
@@ -6188,7 +6320,7 @@ void Runtime::initExports() {
     REG(bvnrt_new_typed_activation); REG(bvnrt_new_activation); REG(bvnrt_apply_rest); REG(bvnrt_query_frame_label);
     READ(bvnrt_get_global); READ(bvnrt_get_global_property); READ(bvnrt_numeric_builtin);
     REG(bvnrt_register_class); REG(bvnrt_register_class_indexed); READ(bvnrt_get_class);
-    REG(bvnrt_set_property); REG(bvnrt_assign_property); REG(bvnrt_set_property_dyn); READ(bvnrt_get_property); READ(bvnrt_get_property_dyn);
+    REG(bvnrt_set_property); REG(bvnrt_assign_property); REG(bvnrt_set_property_dyn); REG(bvnrt_assign_property_dyn); READ(bvnrt_get_scoped); REG(bvnrt_set_scoped); READ(bvnrt_get_property); READ(bvnrt_get_property_dyn);
     REG(bvnrt_get_property_dxns);
     REG(bvnrt_get_descendants);
     READ(bvnrt_get_property_chain); READ(bvnrt_find_prop_holder); READ(bvnrt_class_scope); REG(bvnrt_bind_slot_name);
@@ -6298,8 +6430,10 @@ void as3rt_set_air_runtime(std::string_view version) {
     const auto end=version.data()+version.size();
     const auto part=std::from_chars(version.data(),end,major);
     if (part.ptr!=end && *part.ptr=='.') std::from_chars(part.ptr+1,end,minor);
+    rt.airMajor=major;
     rt.legacyAir=major<3 || (major==3 && minor<=4);
 }
+int as3rt_air_major() { return g_rt ? RT().airMajor : 0; }
 bool as3rt_legacy_air() { return !g_rt || RT().legacyAir; }
 void as3rt_trace_method(uint64_t address,const std::string& owner,const std::string& member,
                         bool isStatic,int kind) {
@@ -6809,7 +6943,7 @@ void as3rt_raise_error(const std::string& qname, const std::string& msg) {
         auto parsed=std::from_chars(msg.data()+prefix.size(),end,id);
         if (parsed.ec!=std::errc{} || (parsed.ptr!=end && *parsed.ptr!=':') || id<0) id=0;
     }
-    if (RT().traceMisses && (id==1065 || id==1034 || id==1014)) RT().traceReceiver(0,msg.c_str());
+    if (RT().traceMisses && (id==1006 || id==1056 || id==1069 || id==1065 || id==1034 || id==1014 || id==1074)) RT().traceReceiver(0,msg.c_str());
     auto& props=RT().objects[payload(err)];
     auto message=RT().makeString(msg);
     // AIR exposes EOFError as an EOFError instance with inherited Error.name.
@@ -7184,7 +7318,14 @@ void as3rt_class_add_static_slot(uint64_t clsAtom, const std::string& name, int 
 }
 void as3rt_defer_script(uint64_t init,uint64_t global,
                         const std::vector<std::pair<uint64_t,uint64_t>>& classes) {
-    RT().deferScript(init,global,classes);
+    auto& rt=RT();
+    if (!classes.empty() && tag_of(init)==8 && rt.funcs[payload(init)].aotAddr) {
+        auto& names=rt.dom(rt.curDomain()).scriptClasses[rt.funcs[payload(init)].aotAddr];
+        names.clear();
+        for (const auto& def:classes)
+            if (tag_of(def.first)==10) names.push_back(rt.objClass[payload(def.first)]);
+    }
+    rt.deferScript(init,global,classes);
 }
 uint64_t as3rt_materialize_definition(uint64_t atom) { return RT().exposeClass(atom); }
 uint64_t as3rt_class_get(const std::string& qname) { return bvnrt_class_get(qname.c_str()); }
@@ -7247,6 +7388,16 @@ uint64_t as3rt_null() { return pack(4, 0); }
 uint64_t as3rt_undefined() { return pack(5, 0); }
 // ---- ApplicationDomain 公共 API ----
 // 创建新域并设为当前域（parent >= 0 时委托父域查找）；返回域 id。
+void bindDomainBytes(DomainBytes fn) { domainBytes=fn; }
+uint64_t domainBuffer(int id) {
+    auto& rt=RT();
+    if (id<0 || size_t(id)>=rt.domains.size()) return as3rt_null();
+    auto value=rt.dom(id).memory;
+    return value ? value : as3rt_null();
+}
+void setDomainBuffer(int id,uint64_t value) {
+    if (id>=0 && size_t(id)<RT().domains.size()) RT().dom(id).memory=value;
+}
 int as3rt_domain_new(int parent) {
     if (RT().domains.empty()) {
         Domain d; d.id = 0; d.parent = -1;
@@ -7326,6 +7477,16 @@ uint64_t as3rt_domain_exported_class(int domainId,const std::string& qname) {
     // Neither a VM short alias nor an internal/private class with the
     // same text is a definition in this public package namespace.
     return meta && meta->namespaceKind==0x16 && meta->name==qname ? cls : 0;
+}
+bool as3rt_sprite_without_playhead(uint64_t instance) {
+    auto& rt=RT();
+    auto cls=as3rt_class_atom_value(instance);
+    const auto sprite=rt.findClass("Sprite"), movie=rt.findClass("MovieClip");
+    for (int depth=0; tag_of(cls)==10 && depth<64; ++depth,cls=rt.superAtomOf(cls)) {
+        if (cls==movie) return false;
+        if (cls==sprite) return true;
+    }
+    return false;
 }
 std::string as3rt_qualified_name(uint64_t value,bool superClass) {
     auto& rt=RT();
@@ -7530,6 +7691,8 @@ void as3rt_domain_clear(int domainId) {
     d.wildcardFields.clear();
     d.missingClasses.clear();
     d.globals.clear();
+    d.memory = 0;
+    d.scratch.clear();
     d.globalAtom = 0;
 }
 // 列出域内全部类名（调试/审计）
@@ -7559,6 +7722,7 @@ static void scriptRoots(Runtime& rt,std::vector<uint64_t>& out) {
     rt.appendInitializerRoots(out);
     for (const auto& item : rt.globalProps) out.push_back(item.second);
     for (const auto& domain : rt.domains) {
+        if (domain.memory) out.push_back(domain.memory);
         out.push_back(domain.globalAtom);
         for (const auto& item : domain.indexedClasses) out.push_back(item.second);
         for (const auto& item : domain.globals) out.push_back(item.second);
